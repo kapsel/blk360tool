@@ -1,0 +1,22 @@
+# Local capture datasets / generated output (never publish these)
+/raw/
+/target/
+/out/
+/t9_cache.npz
+/oracle.npz
+
+# Python / build / tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS noise
+.DS_Store

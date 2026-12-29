@@ -1,0 +1,69 @@
+name: Portable builds
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    name: portable (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-13
+            archive_glob: dist/blk360tool.tar.gz
+            exe: dist/blk360tool/blk360tool
+            python: "3.12"
+          - os: macos-14
+            archive_glob: dist/blk360tool.tar.gz
+            exe: dist/blk360tool/blk360tool
+            python: "3.12"
+          - os: ubuntu-22.04
+            archive_glob: dist/blk360tool.tar.gz
+            exe: dist/blk360tool/blk360tool
+            python: "3.12"
+          - os: windows-2022
+            archive_glob: dist/blk360tool.zip
+            exe: dist/blk360tool/blk360tool.exe
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install ffmpeg
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+            echo "FFMPEG=$(command -v ffmpeg)" >> "$GITHUB_ENV"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+            echo "FFMPEG=$(command -v ffmpeg)" >> "$GITHUB_ENV"
+          else
+            choco install -y ffmpeg
+            echo "FFMPEG=$(where ffmpeg | head -n 1 | tr -d '\r')" >> "$GITHUB_ENV"
+          fi
+      - name: Build portable bundle
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" pyinstaller
+          python packaging/build.py --ffmpeg "$FFMPEG"
+      - name: Smoke-test built executable
+        shell: bash
+        run: |
+          "${{ matrix.exe }}" --help
+          "${{ matrix.exe }}" --version
+          "${{ matrix.exe }}" stats --decode-source synthetic:n=100,seed=1 --json > smoke.json
+          python -c "import json; d=json.load(open('smoke.json')); assert d['count']==100, d"
+          "${{ matrix.exe }}" export --decode-source synthetic:n=100,seed=1 --out smoke.e57 --json > export.json
+          "${{ matrix.exe }}" inspect smoke.e57 --no-decode --json > inspect.json
+          python -c "import json; d=json.load(open('inspect.json')); assert d['ok'], d"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blk360tool-${{ matrix.os }}
+          path: ${{ matrix.archive_glob }}

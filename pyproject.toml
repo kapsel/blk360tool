@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blk360tool"
+version = "0.2.0"
+description = "E57 point-cloud toolkit and BLK360 capture utilities: verify, filter, colour, thermal, export"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    {name = "blk360tool contributors"},
+]
+keywords = ["e57", "point-cloud", "lidar", "blk360", "photogrammetry", "thermal"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+# In-process decoder for the 12-bit RGB photos; without it ffmpeg must be on PATH.
+jpeg = [
+    "imagecodecs>=2024.1",
+]
+dev = [
+    "pytest>=8",
+    "build>=1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/kapsel/blk360tool"
+Issues = "https://github.com/kapsel/blk360tool/issues"
+Changelog = "https://github.com/kapsel/blk360tool/blob/main/CHANGELOG.md"
+
+[project.scripts]
+blk360tool = "blk360tool.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
