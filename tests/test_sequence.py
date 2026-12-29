@@ -68,7 +68,8 @@ def test_vignette_gain_is_cached_and_read_only():
     a = acl.vignette_gain(cal, 64, 48)
     assert acl.vignette_gain({"vignette_grid": grid.copy()}, 64, 48) is a
     assert not a.flags.writeable
-    assert np.allclose(a, acl._vignette_gain(grid, 64, 48, False, False))
+    assert np.allclose(acl.vignette_gain(cal, 64, 48, per_channel=True),
+                       acl._vignette_gain(grid, 64, 48, False, False))
     assert acl.vignette_gain(cal, 64, 48, flip_x=True) is not a
 
 

@@ -53,7 +53,7 @@ def test_hdr_merge_uses_unsaturated_exposure():
     assert merged[3].tolist() == [[50.0, 50.0], [50.0, 50.0]]
 
 
-def test_vignette_gain_is_multiplied_and_mirrored():
+def test_vignette_gain_is_multiplied_and_flippable():
     grid = np.full((24, 32, 3), 2.0, dtype=np.float32)
     grid[:, :16, :] = 2.0
     grid[:, 16:, :] = 4.0
@@ -73,9 +73,20 @@ def test_vignette_gain_is_multiplied_and_mirrored():
     assert np.allclose(rgb[:, :16, :], 20.0)
     assert np.allclose(rgb[:, 48:, :], 40.0)
 
-    mirrored = b.mirror_calibrations({1: cal})[1]
-    assert np.array_equal(mirrored["vignette_grid"], grid[:, ::-1])
-    assert np.array_equal(cal["vignette_grid"], grid)  # original untouched
+    copied = b.mirror_calibrations({1: cal})[1]
+    assert copied is not cal
+    assert np.array_equal(copied["vignette_grid"], grid)  # grid not mirrored
+
+
+def test_vignette_gain_uses_green_channel_unless_per_channel():
+    grid = np.ones((24, 32, 3), dtype=np.float32)
+    grid[..., 0] = 3.0
+    grid[..., 1] = 2.0
+    grid[..., 2] = 1.5
+    cal = {"vignette_grid": grid}
+    assert np.allclose(b.vignette_gain(cal, 64, 48), 2.0)
+    g = b.vignette_gain(cal, 64, 48, per_channel=True)
+    assert np.allclose(g[..., 0], 3.0) and np.allclose(g[..., 2], 1.5)
 
 
 def test_camera_pose_and_projection():
@@ -259,3 +270,27 @@ def test_stereographic_outputs():
     dst2, cov2 = b.equirect_to_stereographic(
         rgb, src_cov, out_width=64, out_height=32, fov_deg=120.0)
     assert dst2.shape == (32, 64, 3)
+
+
+def test_recolour_scan_auto_neutral_is_the_same_for_every_chunk(monkeypatch):
+    # Left half of the photo is reddish, right half bluish.  Auto neutral
+    # gains must come from the whole scan, not from each chunk, or chunks
+    # that see different parts of the scene get different colour casts.
+    cal = {"R": np.eye(3), "t": np.zeros(3),
+           "P": np.array([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])}
+    img = np.zeros((4, 100, 100), dtype=np.uint16)
+    img[:3, :, :50] = np.array([300, 150, 75])[:, None, None]
+    img[:3, :, 50:] = np.array([75, 150, 300])[:, None, None]
+    metas = [{"cam_id": 1, "azimuth": 0.0, "width": 100, "height": 100,
+              "exposure": 1}]
+    import blk360tool.colour as col
+    monkeypatch.setattr(col, "_prepare_photo_data",
+                        lambda *a, **k: (metas, [img], {1: cal}, np.eye(3)))
+    points = np.array([[-0.3, 0.0, 1.0], [-0.2, 0.1, 1.0],
+                       [0.2, 0.0, 1.0], [0.3, -0.1, 1.0]])
+    whole = col.recolour_scan(points, {}, [], ".", Q=np.eye(3), scale=0.5,
+                              neutral="auto", chunk_size=100)[0]
+    chunked = col.recolour_scan(points, {}, [], ".", Q=np.eye(3), scale=0.5,
+                                neutral="auto", chunk_size=2)[0]
+    assert np.array_equal(whole, chunked)
+    assert whole[0, 0] > whole[0, 2] and whole[3, 2] > whole[3, 0]

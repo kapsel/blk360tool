@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "blk360tool"
-version = "0.2.0"
+version = "0.2.1"
 description = "E57 point-cloud toolkit and BLK360 capture utilities: verify, filter, colour, thermal, export"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -686,3 +686,22 @@ New findings from my probing (all on `raw/dataentry_1771.bin` unless noted):
   reports `page_checksums`.
 - Re-generated `out/blk360_seq024_scan1771_clean.e57`: 140,391/140,391 pages
   checksum-ok, payload round-trip identical, inspect ok, selftest passes.
+
+### Dec 30 — horizontal colour bands in photo colouring; vignetting grid use
+
+- Hard-edged, full-width horizontal colour bands in `paint_points` previews
+  were not camera differences: `recolour_scan` passes `neutral="auto"` down to
+  `blend_point_colours` per 300k-point chunk, so every chunk got its own
+  neutral gains.  At preview width 1536 the band edges sat exactly at rows
+  195/390/586 (300000/1536), inside single-photo coverage.  Fixed by solving
+  the auto neutral once per scan from a 200k random point sample.
+- Camera overlap agreement (median log ratio of the same sphere points seen
+  by two photos, unsaturated pixels only, 11 sequences): raw cameras agree
+  within a few percent in chroma; the per-channel vignetting grid made it
+  worse.  Mean chroma / brightness mismatch: grid as used 3.46% / 9.37%,
+  green grid for all channels 2.53% / 9.37%, grid not mirrored 3.21% /
+  8.24%, both 2.53% / 8.24% (flip-y, rot180, sqrt, no grid all worse).
+  Default is now: unmirrored green grid.
+- Still open: blown highlights (sensor 4095 in all channels) turn magenta or
+  green after white balance + colour matrix because channels are clipped
+  separately; fixed output scale 0.16 clips bright walls per channel.

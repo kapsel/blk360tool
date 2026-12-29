@@ -319,11 +319,14 @@ Only `require_finite=True` is enabled by default.
 ## Colour alignment and seams
 
 - RGB JPEGs are mirrored in x relative to the calibrated projection; colours
-  are sampled with `u → W − 1 − u` and the vignetting grid is mirrored.
+  are sampled with `u → W − 1 − u`; the vignetting grid is already in the
+  stored pixels' orientation and is not mirrored.
 - Calibration-frame → scan-frame rotation is the exact signed permutation
   `Q_EXACT = [[0,-1,0],[0,0,-1],[1,0,0]]` (legacy `Q_FIT` via `--q-fit`).
 - Vignetting grid values are **correction gains** (multiply, not divide):
-  ~1 in the centre and >1 at corners.
+  ~1 in the centre and >1 at corners. Only the green grid is applied, to all
+  three channels (`vignette_gain(..., per_channel=True)` for the old
+  behaviour).
 - Neutral gains from the target XML (`0.8601, 1.0, 1.0242`) are applied before
   the colour matrix; default scale is `0.16`.
 - Photos are blended in linear camera RGB with angular falloff and smooth

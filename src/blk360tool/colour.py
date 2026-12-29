@@ -899,8 +899,15 @@ _VIGNETTE_CACHE = {}
 _VIGNETTE_CACHE_MAX = 8
 
 
-def vignette_gain(cal, width, height, flip_x=False, flip_y=False):
+def vignette_gain(cal, width, height, flip_x=False, flip_y=False,
+                  per_channel=False):
     """Bilinear sample of the 32x24 RGB vignetting gain grid -> (H,W,3).
+
+    By default only the grid's green channel is used, for all three colour
+    channels: it corrects the brightness falloff without the grid's colour
+    differences, which made neighbouring cameras disagree in colour where
+    their photos overlap (see docs/development/NOTES.md, Dec 30).
+    ``per_channel=True`` applies the red/green/blue grids separately.
 
     Results are cached by grid contents and size (a scan colours every photo
     once per chunk, all with the same few grids); the returned array is
@@ -910,6 +917,8 @@ def vignette_gain(cal, width, height, flip_x=False, flip_y=False):
     if grid is None:
         return np.ones((height, width, 3))
     g = np.ascontiguousarray(grid, dtype=np.float64)
+    if not per_channel and g.ndim == 3 and g.shape[2] == 3:
+        g = np.ascontiguousarray(np.repeat(g[:, :, 1:2], 3, axis=2))
     key = (g.shape, g.tobytes(), int(width), int(height), bool(flip_x), bool(flip_y))
     hit = _VIGNETTE_CACHE.get(key)
     if hit is not None:
@@ -1515,20 +1524,15 @@ Q_THERMAL = np.array(
 
 
 def mirror_calibrations(cameras):
-    """Copy camera calibrations with vignetting grids mirrored in x.
+    """Copy camera calibrations for sampling the stored (x-mirrored) JPEGs.
 
-    The stored JPEGs are mirrored relative to the calibrated image x-axis;
-    the projector samples with u -> W-1-u, so the vignetting grid is mirrored
-    to stay aligned with the stored pixels.
+    The stored JPEGs are mirrored relative to the calibrated image x-axis and
+    the projector samples with u -> W-1-u.  The vignetting grid is already in
+    the stored pixels' orientation and is left as it is: mirroring it made
+    overlapping photos disagree more in brightness (docs/development/NOTES.md,
+    Dec 30).  Kept so callers get independent copies.
     """
-    out = {}
-    for cid, cal in cameras.items():
-        c = dict(cal)
-        g = c.get("vignette_grid")
-        if g is not None:
-            c["vignette_grid"] = np.asarray(g)[:, ::-1]
-        out[cid] = c
-    return out
+    return {cid: dict(cal) for cid, cal in cameras.items()}
 
 
 def photo_batches(entries, hdr=False):
@@ -1738,6 +1742,21 @@ def recolour_scan(points_xyz, seq, photo_entries, raw_dir, *, Q=None,
             angle_power=angle_power, neutral=neutral,
             apply_distortion=apply_distortion, info=info,
             occlusion=occlusion, occlusion_tol=occlusion_tol)
+    # "auto" neutral gains are fixed once for the whole scan from a random
+    # sample: solving them per chunk gave every chunk its own colour cast,
+    # seen as hard horizontal bands at chunk boundaries.
+    if isinstance(neutral, str) and neutral == "auto" and N > 0:
+        rng = np.random.default_rng(1)
+        n_s = min(gain_sample, N)
+        sub = rng.choice(N, n_s, replace=False) if n_s < N else np.arange(N)
+        probe = {}
+        blend_point_colours(
+            points_xyz[sub], metas, cams, images, Q=Q, colour_matrix=cm,
+            scale=scale, feather=feather, solve_gains=False,
+            angle_power=angle_power, fixed_gains=gains, neutral="auto",
+            apply_distortion=apply_distortion, info=probe,
+            occlusion=occlusion, occlusion_tol=occlusion_tol, blend=blend)
+        neutral = tuple(probe.get("neutral_used", (1.0, 1.0, 1.0)))
     rgb = np.zeros((N, 3), dtype=np.uint8)
     coloured = np.zeros(N, dtype=bool)
     dom = np.full(N, -1, dtype=np.int16)

@@ -16,7 +16,7 @@ def test_help_and_version(capsys):
                 "verify-all", "stats", "export", "e2e", "compare", "roundtrip",
                 "batch", "discover", "convert", "calibrate", "merge", "undistort"):
         assert cmd in text
-    assert b.__version__ == "0.2.0"
+    assert b.__version__ == "0.2.1"
 
     import pytest
     with pytest.raises(SystemExit) as exc:

@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-30
+
+### Fixed
+- `recolour_scan` with `neutral="auto"` (`paint_points(auto_neutral=True)`,
+  `--auto-neutral`) solved the neutral gains separately for every 300k-point
+  chunk, giving each chunk its own colour cast: hard horizontal bands in
+  previews and colour shifts between chunks in exports.  The gains are now
+  solved once per scan from a random sample.
+- Neighbouring cameras disagreed in colour and brightness where their photos
+  overlap.  The vignetting grid is no longer mirrored in x
+  (`mirror_calibrations` now only copies) and only its green channel is
+  applied to all three colour channels; `vignette_gain(per_channel=True)`
+  keeps the old per-channel gains.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

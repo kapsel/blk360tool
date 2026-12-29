@@ -78,7 +78,8 @@ implemented in `work/blk360tool.py` on top of `work/agent_colour_lib.py`.
 ## Colour alignment / seams
 
 - RGB JPEGs are mirrored in x relative to the calibrated projection:
-  the pipeline samples with `u -> W-1-u` and mirrors the vignetting grid.
+  the pipeline samples with `u -> W-1-u`; the vignetting grid is not mirrored
+  and only its green channel is applied (NOTES.md, Dec 30).
 - Calibration-frame → scan-frame rotation is the signed permutation
   `Q_EXACT = [[0,-1,0],[0,0,-1],[1,0,0]]` (legacy approximate `Q_FIT` is
   available with `--q-fit`).
