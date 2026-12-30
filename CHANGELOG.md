@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-30
+
+### Fixed
+- Overlapping photos were placed 1-2.5 degrees apart (ghosted edges and
+  doubled objects in previews and photo-coloured exports).  The focal lengths
+  stored for the three photo cameras are about 5% too short; the parser now
+  multiplies them by `PHOTO_FOCAL_SCALE` (1.05), which cuts the median offset
+  between neighbouring photos from 7-12 px to 3-6 px at 2048 px panorama
+  width.  The stored matrix stays in `cal["P_stored"]` and
+  `parse_datasequence_proto(path, focal_scale=1.0)` gives the old behaviour.
+  The thermal camera is not changed.
+
 ## [0.2.1] - 2026-12-30
 
 ### Fixed

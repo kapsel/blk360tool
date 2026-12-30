@@ -294,3 +294,42 @@ def test_recolour_scan_auto_neutral_is_the_same_for_every_chunk(monkeypatch):
                                 neutral="auto", chunk_size=2)[0]
     assert np.array_equal(whole, chunked)
     assert whole[0, 0] > whole[0, 2] and whole[3, 2] > whole[3, 0]
+
+
+def _pb_bytes(field, payload):
+    def varint(n):
+        out = bytearray()
+        while True:
+            byte = n & 0x7F
+            n >>= 7
+            out.append(byte | (0x80 if n else 0))
+            if not n:
+                return bytes(out)
+    return varint(field << 3 | 2) + varint(len(payload)) + payload
+
+
+def _pb_varint(field, value):
+    return bytes([field << 3, value])
+
+
+def test_parse_datasequence_scales_photo_camera_focal_only(tmp_path):
+    M = np.eye(4, dtype="<f4").tobytes()
+    P = np.diag([1.8, 2.4, 1.0, 1.0]).astype("<f4").tobytes()
+    entries = b"".join(
+        _pb_bytes(1, _pb_varint(1, cid) + _pb_bytes(2, _pb_bytes(2, M) + _pb_bytes(3, P)))
+        for cid in (1, 2, 3, 4))
+    path = tmp_path / "datasequence_7.proto"
+    path.write_bytes(_pb_varint(1, 7) + _pb_bytes(13, entries))
+
+    seq = b.parse_datasequence_proto(str(path))
+    s = b.colour.PHOTO_FOCAL_SCALE
+    for cid in (1, 2, 3):
+        cal = seq["cameras"][cid]
+        assert np.allclose(np.diag(cal["P"])[:2], [1.8 * s, 2.4 * s])
+        assert np.allclose(np.diag(cal["P_stored"])[:2], [1.8, 2.4])
+        assert cal["P"][2, 2] == cal["P_stored"][2, 2]
+    # the thermal camera keeps its stored focal length
+    assert np.allclose(np.diag(seq["cameras"][4]["P"])[:2], [1.8, 2.4])
+
+    raw = b.parse_datasequence_proto(str(path), focal_scale=1.0)
+    assert np.allclose(raw["cameras"][1]["P"], raw["cameras"][1]["P_stored"])

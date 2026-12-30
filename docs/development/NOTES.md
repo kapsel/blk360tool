@@ -705,3 +705,23 @@ New findings from my probing (all on `raw/dataentry_1771.bin` unless noted):
 - Still open: blown highlights (sensor 4095 in all channels) turn magenta or
   green after white balance + colour matrix because channels are clipped
   separately; fixed output scale 0.16 clips bright walls per channel.
+
+### Dec 30 — photo cameras: stored focal length ~5% short
+
+Overlapping photos of one scan were visibly offset (doubled edges, ghosted
+people). Measured by projecting every photo of a sequence on its own onto a
+sphere (preview path, 2048 px wide) and phase-correlating 64 px patches in
+every overlapping pair; the median patch shift per pair is the offset.
+
+- The offset (7-14 px, about 1.2-2.5 deg) is the same for sphere radii from
+  1.5 m to 1 km, so it is not parallax from the missing depth.
+- Neighbouring photos of the same camera are shifted consistently along the
+  image axis: a field-of-view error, not a pose error.
+- Scaling P[0,0] and P[1,1] of cameras 1-3 by a common factor, median |shift|:
+  seq40 1.00 -> 7.3 px, 1.04 -> 3.0, 1.06 -> 5.2; seq17 1.00 -> ~10,
+  1.06 -> 4.0, 1.08 -> 3.6; seq2 1.06 -> 2.7; seq5 1.05 -> 3.6; seq25
+  1.06 -> 3.0; seq30 1.06 -> 3.6; seq38 1.05 -> 2.8. Outdoor scenes prefer
+  1.04-1.05, indoor 1.05-1.06; 1.05 was chosen (`PHOTO_FOCAL_SCALE`).
+- Remaining 3-6 px could come from per-ring or per-scan differences; a
+  per-scan fit from the overlaps is possible but not done.
+- Camera 4 (thermal) was not measured and is left at its stored value.

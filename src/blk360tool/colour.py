@@ -178,8 +178,23 @@ def parse_dataentry_proto(path):
     return out
 
 
-def parse_datasequence_proto(path):
-    """Parse raw/datasequence_*.proto: sequence metadata + camera calibration."""
+# The stored focal lengths of the three photo cameras are about 5% too short
+# (field of view too wide): overlapping photos of one scan disagree by 1-2.5
+# degrees, the same at every assumed distance. Fitted on our own scans by
+# phase correlation of photo overlaps; see docs/development/NOTES.md (Dec 30).
+PHOTO_FOCAL_SCALE = 1.05
+PHOTO_CAMERAS = (1, 2, 3)
+
+
+def parse_datasequence_proto(path, focal_scale=None):
+    """Parse raw/datasequence_*.proto: sequence metadata + camera calibration.
+
+    ``cal["P"]`` of the photo cameras has the focal terms multiplied by
+    ``focal_scale`` (default ``PHOTO_FOCAL_SCALE``; 1.0 gives the stored
+    values). The stored matrix is always kept in ``cal["P_stored"]``.
+    """
+    if focal_scale is None:
+        focal_scale = PHOTO_FOCAL_SCALE
     with open(path, "rb") as f:
         pb = _parse_pb(f.read())
     out = {"sequence": _scalar(pb, 1), "cameras": {}}
@@ -212,11 +227,16 @@ def parse_datasequence_proto(path):
         if 2 not in d or 3 not in d:
             continue
         M = _mat4(d[2])
-        P = _mat4(d[3])
+        P_stored = _mat4(d[3])
+        P = P_stored.copy()
+        if cam_id in PHOTO_CAMERAS:
+            P[0, 0] *= focal_scale
+            P[1, 1] *= focal_scale
         cal = {
             "R": M[:3, :3].copy(),
             "t": M[3, :3].copy(),
-            "P": P.copy(),
+            "P": P,
+            "P_stored": P_stored.copy(),
             "f4_distortion": _f32s(d[4]).copy() if 4 in d else None,
             "f5_flags": _f32s(d[5]).copy() if 5 in d else None,
             "f6_u16": np.frombuffer(d[6], dtype="<u2").copy() if 6 in d else None,
