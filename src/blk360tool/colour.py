@@ -693,20 +693,28 @@ def undistort_jpeg12(path, cal, **kwargs):
     return undistort_image(img, cal, **kwargs)
 
 
-def hdr_merge(exposures, rel_exposures=None, saturation=3800):
-    """Merge 3 bracketed 4-plane images ordered dark->mid->bright.
+def hdr_merge(exposures, rel_exposures=None, saturation=2400, soft=800):
+    """Merge bracketed 4-plane images ordered dark->mid->bright.
 
     exposures: list of (4,H,W) uint16 arrays; rel exposures default [1,4,16].
     Returns float32 (4,H,W) in units of the dark exposure.
+
+    The exposure is chosen per pixel, not per plane: once any plane of a
+    pixel nears saturation (the sensor clips at about 4039), the other planes
+    of that pixel are no longer proportional to the light either, and red and
+    blue already turn non-linear from about 2000-2500 (blue can read 5-9x the
+    darker exposure instead of 4x), so the whole pixel comes from the next
+    darker exposure.  The change is faded in over ``soft``
+    levels below ``saturation`` of the pixel's brightest plane.
     """
     if rel_exposures is None:
         rel_exposures = [1.0, 4.0, 16.0]
     imgs = [e.astype(np.float32) / r for e, r in zip(exposures, rel_exposures)]
-    out = imgs[-1].copy()
-    for n in range(len(imgs) - 1, 0, -1):
-        prev = imgs[n - 1]
-        sat = exposures[n] >= saturation
-        out = np.where(sat, prev, out)
+    out = imgs[0]
+    for n in range(1, len(imgs)):
+        top = exposures[n].max(axis=0).astype(np.float32)
+        w = np.clip((float(saturation) - top) / float(soft), 0.0, 1.0)[None]
+        out = out + (imgs[n] - out) * w
     return out
 
 
@@ -1026,6 +1034,206 @@ def camera_rgb_from_raw(raw_planes, cal=None, white_balance=(1.0, 1.0, 1.0),
         rgb = rgb * g
     rgb = rgb * np.asarray(white_balance, dtype=np.float32)[None, None, :]
     return rgb.astype(np.float32)
+
+
+# Colour shading of the photo cameras, fitted on our own scans from where
+# neighbouring photos overlap (docs/development/NOTES.md, Dec 30): per camera,
+# log(R/G), log(B/G) and log(G) of a photo's error as a polynomial in image
+# position x = 2u/W - 1, y = 2v/H - 1 (in the mirrored image the blend uses),
+# terms 1, x, y, x^2, y^2, xy, r^4, x r^2, y r^2.
+PHOTO_SHADING = {
+    1: (
+        (-0.02075, +0.00368, +0.05396),
+        (+0.04189, -0.00818, -0.03079),
+        (-0.00015, +0.01415, -0.00808),
+        (-0.07801, +0.02414, -0.03499),
+        (-0.14741, +0.06839, -0.05632),
+        (+0.01243, +0.00200, +0.00860),
+        (+0.03381, -0.01278, +0.01860),
+        (-0.00024, -0.00589, +0.00354),
+        (+0.00444, -0.00531, -0.01519),
+    ),
+    2: (
+        (+0.00000, +0.00000, +0.00000),
+        (+0.04000, -0.00847, -0.06828),
+        (+0.00643, -0.00527, +0.00755),
+        (-0.16949, +0.03660, -0.07174),
+        (-0.09608, +0.07166, -0.05886),
+        (+0.00306, +0.00257, -0.01897),
+        (+0.02232, -0.02055, +0.02160),
+        (-0.01178, +0.00744, +0.04755),
+        (-0.00318, +0.00502, -0.00347),
+    ),
+    3: (
+        (-0.01864, +0.01027, -0.03651),
+        (+0.02509, -0.01609, +0.06509),
+        (-0.01351, +0.01365, +0.00200),
+        (-0.15709, +0.04286, +0.00354),
+        (-0.17311, +0.07040, -0.06967),
+        (-0.00083, +0.00348, -0.02266),
+        (+0.04955, -0.01488, +0.01627),
+        (-0.02138, +0.00673, -0.05235),
+        (+0.00960, -0.00431, -0.00372),
+    ),
+}
+
+
+def _shading_basis(x, y):
+    r2 = x * x + y * y
+    return np.stack([np.ones_like(x), x, y, x * x, y * y, x * y, r2 * r2, x * r2, y * r2], -1)
+
+
+_SHADING_CACHE = {}
+
+
+def photo_shading_gain(cam_id, width, height):
+    """(H, W, 3) gains that remove a photo camera's colour shading (1 if unknown)."""
+    key = (int(cam_id), int(width), int(height))
+    g = _SHADING_CACHE.get(key)
+    if g is None:
+        coef = PHOTO_SHADING.get(int(cam_id))
+        if coef is None:
+            g = np.ones((height, width, 3), dtype=np.float32)
+        else:
+            x = (2.0 * np.arange(width, dtype=np.float64) / width - 1.0)[None, :]
+            y = (2.0 * np.arange(height, dtype=np.float64) / height - 1.0)[:, None]
+            x, y = np.broadcast_arrays(x, y)
+            f = _shading_basis(x, y) @ np.asarray(coef, dtype=np.float64)   # (H, W, 3)
+            lg = -f[..., 2]
+            g = np.exp(np.stack([lg - f[..., 0], lg, lg - f[..., 1]], -1)).astype(np.float32)
+        if len(_SHADING_CACHE) > 8:
+            _SHADING_CACHE.clear()
+        _SHADING_CACHE[key] = g
+    return g
+
+
+HIGHLIGHTS = True
+SHADING = True
+RAW_SATURATION = 4000.0
+
+
+def neutral_clipped(rgb, img, meta, saturation=RAW_SATURATION, soft=0.15):
+    """Make sensor-clipped pixels neutral before the colour matrix.
+
+    ``img`` holds the photo values before vignetting and white balance (for an
+    HDR merge in mid-exposure units, with ``meta["_sat_scale"]`` the factor
+    to the darkest exposure).  Pixels whose largest channel reaches
+    ``saturation`` lose their (wrong) colour: they move to the brightest of
+    their three channels, faded in over the top ``soft`` fraction.
+    """
+    level = float(saturation) * float(meta.get("_sat_scale", 1.0))
+    m = img[:3].max(axis=0).astype(np.float32)
+    t = np.clip((m - level * (1.0 - soft)) / (level * soft), 0.0, 1.0)
+    if not t.any():
+        return rgb
+    top = rgb.max(axis=2, keepdims=True)
+    return rgb + (top - rgb) * t[:, :, None]
+
+
+TONE_KNEE = 200.0
+
+
+# Typical auto-neutral gains (r, b) on our scans and how far a scene may move
+# them (in log units, 0.15 = about 16%); see docs/development/NOTES.md, Dec 30.
+NEUTRAL_PRIOR = (0.90, 0.97)
+NEUTRAL_LIMIT = 0.15
+
+
+def auto_neutral_gains(cam_rgb, colour_matrix=None, trim=0.05,
+                       radii=(0.30, 0.20, 0.12, 0.08), min_share=0.02,
+                       prior=None, limit=None):
+    """Gains (r, 1, b) that make the scene's near-white surfaces grey in the output.
+
+    ``cam_rgb`` are white-balanced camera colours, before the row-vector
+    ``colour_matrix``.  The matrix does not map camera grey to output grey
+    (for the BLK360 (1,1,1) comes out about 5% red and 2% blue heavy), so
+    colours are compared with the camera colour that the matrix turns grey.
+
+    The starting point is the median colour of the brightest quarter (a grey
+    world over the whole scene is pulled off by a big coloured surface, such
+    as a green door).  The estimate is then refined, in steps with a shrinking chroma radius, from
+    the brighter half of the colours that lie near the current estimate of
+    grey (walls, ceilings, paper), so coloured surfaces stop steering it.
+    The brightest and darkest ``trim`` fraction (clipped lamps, black) is
+    always left out.  When too few near-grey colours are found the previous
+    estimate is kept.
+
+    No scene statistic is right everywhere (cream tiles look like white
+    walls, sunlit streets are meant to look warm), so the result may move at
+    most ``limit`` (log units) from ``prior``, the typical gains on our scans.
+    """
+    if prior is None:
+        prior = NEUTRAL_PRIOR
+    if limit is None:
+        limit = NEUTRAL_LIMIT
+    cam_rgb = np.asarray(cam_rgb, dtype=np.float64).reshape(-1, 3)
+    target = np.ones(3)
+    if colour_matrix is not None:
+        try:
+            t = np.ones(3) @ np.linalg.inv(np.asarray(colour_matrix, dtype=np.float64))
+            if np.all(t > 0):
+                target = t / t[1]
+        except np.linalg.LinAlgError:
+            pass
+    c = cam_rgb / target
+    c = c[np.all(c > 1e-6, axis=1)]
+    if len(c) == 0:
+        return [1.0, 1.0, 1.0]
+    lum = c.sum(axis=1)
+    if trim and len(c) >= 20:
+        lo, hi = np.quantile(lum, [float(trim), 1.0 - float(trim)])
+        keep = (lum >= lo) & (lum <= hi)
+        if keep.any():
+            c, lum = c[keep], lum[keep]
+    chroma = np.log(c[:, [0, 2]]) - np.log(c[:, [1]])
+    # start from the brightest quarter, where white surfaces usually are
+    est = np.median(chroma[lum >= np.quantile(lum, 0.75)], axis=0)
+    bright = lum >= np.median(lum)
+    for radius in radii:
+        near = bright & (np.abs(chroma - est).max(axis=1) < radius)
+        if near.sum() < max(10, min_share * len(c)):
+            break
+        est = np.median(chroma[near], axis=0)
+    gains = np.exp(-est)
+    if limit is not None and prior is not None:
+        lp = np.log(np.asarray(prior, dtype=np.float64))
+        gains = np.exp(lp + np.clip(np.log(gains) - lp, -float(limit), float(limit)))
+    return [float(np.clip(gains[0], 0.35, 2.8)), 1.0, float(np.clip(gains[1], 0.35, 2.8))]
+
+
+def tone_shoulder(out, knee=TONE_KNEE, white=255.0):
+    """Compress luminance above ``knee`` smoothly towards ``white``, keeping hue.
+
+    Values below the knee are unchanged; above it the curve approaches white
+    exponentially, so an HDR merge's brighter-than-white detail (lamps,
+    windows, sunlit walls) stays visible instead of flattening to white.
+    """
+    out = np.asarray(out, dtype=np.float32)
+    lum = out @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    r = float(white) - float(knee)
+    if r <= 0 or not (lum > knee).any():
+        return out
+    new = np.where(lum > knee, knee + r * (1.0 - np.exp(-(lum - knee) / r)), lum)
+    return out * (new / np.maximum(lum, 1e-6))[..., None]
+
+
+def fit_highlights(out, limit=255.0):
+    """Bring colours above ``limit`` into range without changing their hue.
+
+    A colour whose brightest channel exceeds ``limit`` is desaturated towards
+    its luminance until it fits; one brighter than ``limit`` overall becomes
+    white.  Plain per-channel clipping instead turns such colours magenta,
+    yellow or cyan.
+    """
+    out = np.asarray(out, dtype=np.float32)
+    mx = out.max(axis=-1, keepdims=True)
+    over = mx > limit
+    if not over.any():
+        return out
+    lum = out @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    lum = np.minimum(lum[..., None], limit)
+    t = np.clip((limit - lum) / np.maximum(mx - lum, 1e-6), 0.0, 1.0)
+    return np.where(over, lum + (out - lum) * t, out)
 
 
 def apply_colour_matrix(cam_rgb, colour_matrix, scale, neutral=(0.86, 1.0, 1.024)):
@@ -1381,12 +1589,16 @@ def blend_point_colours(points_xyz, photo_items, cal_cameras, images, *,
         if cal.get("vignette_grid") is not None:
             g = vignette_gain(cal, W, H)
             rgb = rgb * g
+        if SHADING:
+            rgb = rgb * photo_shading_gain(meta["cam_id"], W, H)
         wb = white_balance if white_balance is not None else (
             meta.get("white_balance_r", 1.0),
             meta.get("white_balance_g", 1.0),
             meta.get("white_balance_b", 1.0),
         )
         rgb = rgb * np.asarray(wb, dtype=np.float32)[None, None, :]
+        if HIGHLIGHTS:
+            rgb = neutral_clipped(rgb, img, meta)
         pcol = sample_image_planes(rgb.transpose(2, 0, 1), u[idx], v[idx], bilinear=True)
         o = np.array([(W / 2.0), (H / 2.0)])
         # angular weight: distance from principal point / half-diagonal
@@ -1438,17 +1650,7 @@ def blend_point_colours(points_xyz, photo_items, cal_cameras, images, *,
         den += w
     cam_rgb = num / np.maximum(den, 1e-6)[:, None]
     if isinstance(neutral, str) and neutral == "auto":
-        seen = den > 1e-6
-        if seen.any():
-            mu = cam_rgb[seen].mean(axis=0)
-            g = float(mu[1]) if mu[1] > 1e-6 else float(mu.mean())
-            neutral = [
-                float(np.clip(g / max(float(mu[0]), 1e-6), 0.35, 2.8)),
-                1.0,
-                float(np.clip(g / max(float(mu[2]), 1e-6), 0.35, 2.8)),
-            ]
-        else:
-            neutral = (1.0, 1.0, 1.0)
+        neutral = auto_neutral_gains(cam_rgb[den > 1e-6], colour_matrix)
     neutral_used = ([1.0, 1.0, 1.0] if neutral is None
                     else [float(x) for x in neutral])
     if info is not None:
@@ -1458,8 +1660,12 @@ def blend_point_colours(points_xyz, photo_items, cal_cameras, images, *,
     if colour_matrix is None:
         # default identity
         colour_matrix = np.eye(3)
-    rgb8 = np.clip(np.round((cam_rgb @ colour_matrix.astype(np.float32)) * scale), 0, 255)
-    rgb8 = rgb8.astype(np.uint8)
+    out = (cam_rgb @ colour_matrix.astype(np.float32)) * scale
+    if HIGHLIGHTS:
+        if TONE_KNEE:
+            out = tone_shoulder(out)
+        out = fit_highlights(out)
+    rgb8 = np.clip(np.round(out), 0, 255).astype(np.uint8)
     if photometric_profile is not None:
         rgb8 = apply_photometric_profile(rgb8, photometric_profile)
         if info is not None:
@@ -1605,6 +1811,7 @@ def recolour_points(points_xyz, seq, photo_entries, raw_dir, *, Q=None,
             exps = [float(e["photo"]["exposure"]) for e in entries]
             rel = [x / exps[0] for x in exps]
             img = hdr_merge(imgs, rel_exposures=rel) * rel[len(rel) // 2]
+            metas[len(images)] = dict(meta, _sat_scale=rel[len(rel) // 2])
         if mirror_u:
             img = np.ascontiguousarray(img[:, :, ::-1])
         images.append(img)
@@ -1679,6 +1886,7 @@ def _decode_photo_batches(photo_entries, raw_dir, *, hdr=False,
             exps = [float(e["photo"]["exposure"]) for e in entries]
             rel = [x / exps[0] for x in exps]
             img = hdr_merge(imgs, rel_exposures=rel) * rel[len(rel) // 2]
+            metas[len(images)] = dict(_meta, _sat_scale=rel[len(rel) // 2])
         if mirror_u:
             img = np.ascontiguousarray(img[:, :, ::-1])
         images.append(img)

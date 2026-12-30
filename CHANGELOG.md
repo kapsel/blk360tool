@@ -4,6 +4,46 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-12-30
+
+### Fixed
+- Blown-out lamps and windows no longer come out magenta, green or cyan in
+  photo colours.  Pixels the sensor clipped are made neutral before the
+  colour matrix (`neutral_clipped`), and colours brighter than white are
+  desaturated until they fit instead of being clipped per channel
+  (`fit_highlights`), so they keep their hue or turn white.  A soft shoulder
+  (`tone_shoulder`, from `TONE_KNEE` = 200) compresses the brightest tones
+  instead of cutting them off.
+- `hdr_merge` chose the exposure per colour plane, which mixed exposures
+  within a pixel and gave purple patches: in the brighter exposure red and
+  blue turn non-linear well before the sensor clips.  It now chooses per
+  pixel from its brightest plane and fades to the darker exposure between
+  1600 and 2400 levels.
+- Visible colour seams between neighbouring photos: each photo camera's
+  colour shading (up to about 10-15% in red towards the image edges) is now
+  removed with a correction fitted from photo overlaps (`PHOTO_SHADING`,
+  `photo_shading_gain`).  On scans not used for the fit, the colour mismatch
+  between overlapping photos drops from 3.8% to 1.5% (red/green) and from
+  2.3% to 1.6% (blue/green).
+- The automatic colour-cast correction (`neutral="auto"`,
+  `auto_neutral_gains`) made the image pink: it balanced the colours before
+  the colour matrix, which does not map grey to grey.  It now makes the
+  scene's near-white surfaces grey in the output, starting from the
+  brightest quarter and ignoring the brightest and darkest 5%, and stays
+  within about 15% (`NEUTRAL_LIMIT`) of the typical correction on our scans
+  (`NEUTRAL_PRIOR`).
+
+The highlight handling and the shading correction can be switched off with
+the module settings `colour.HIGHLIGHTS` and `colour.SHADING`.  They apply to
+photo colouring of points (`paint_points`, `convert_sequence`,
+`recolour_scan`, the `colour` and `convert` commands); the `panorama`
+command has its own colour path and is unchanged.
+
+### Changed
+- The `Portable builds` workflow runs again: the retired `macos-13` and
+  `macos-14` runners are replaced by `macos-latest`, and the export smoke test
+  writes a template E57 first.
+
 ## [0.2.2] - 2026-12-30
 
 ### Fixed

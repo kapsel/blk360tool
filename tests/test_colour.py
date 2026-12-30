@@ -34,23 +34,24 @@ def test_thermal_unseen_mask():
 
 
 def test_hdr_merge_uses_unsaturated_exposure():
-    # 4 planes, 2x2; exposure ratios 1:4:16, saturation threshold 3800.
-    dark = np.zeros((4, 2, 2), dtype=np.uint16)
-    mid = np.zeros((4, 2, 2), dtype=np.uint16)
-    bright = np.zeros((4, 2, 2), dtype=np.uint16)
-    # plane 0: all exposures unsaturated -> bright/16 = 1600/16 = 100
-    dark[0] = 100; mid[0] = 400; bright[0] = 1600
-    # plane 1: bright saturated -> mid/4 = 400/4 = 100
-    dark[1] = 100; mid[1] = 400; bright[1] = 4000
-    # plane 2: bright and mid saturated -> dark/1 = 100
-    dark[2] = 100; mid[2] = 4000; bright[2] = 4000
-    # plane 3: bright 800 -> 800/16 = 50
-    dark[3] = 50; mid[3] = 200; bright[3] = 800
+    # 4 planes, 1x4 pixels; exposure ratios 1:4:16.
+    dark = np.zeros((4, 1, 4), dtype=np.uint16)
+    mid = np.zeros((4, 1, 4), dtype=np.uint16)
+    bright = np.zeros((4, 1, 4), dtype=np.uint16)
+    # pixel 0: nothing saturated -> bright/16
+    dark[:, 0, 0] = 100; mid[:, 0, 0] = 400; bright[:, 0, 0] = 1600
+    # pixel 1: green clipped in bright, blue inflated there -> the whole pixel from mid
+    dark[:, 0, 1] = 100; mid[:, 0, 1] = 400; bright[:, 0, 1] = [1600, 4039, 2500, 4039]
+    # pixel 2: mid and bright clipped in one plane -> dark
+    dark[:, 0, 2] = 900; mid[:, 0, 2] = [3600, 4039, 3600, 3600]; bright[:, 0, 2] = 4039
+    # pixel 3: bright halfway into the fade -> half bright, half mid
+    dark[:, 0, 3] = 200; mid[:, 0, 3] = 800; bright[:, 0, 3] = [1000, 2000, 1000, 1000]
     merged = b.hdr_merge([dark, mid, bright])
-    assert merged[0].tolist() == [[100.0, 100.0], [100.0, 100.0]]
-    assert merged[1].tolist() == [[100.0, 100.0], [100.0, 100.0]]
-    assert merged[2].tolist() == [[100.0, 100.0], [100.0, 100.0]]
-    assert merged[3].tolist() == [[50.0, 50.0], [50.0, 50.0]]
+    assert np.allclose(merged[:, 0, 0], 100.0)
+    assert np.allclose(merged[:, 0, 1], 100.0)
+    assert np.allclose(merged[:, 0, 2], 900.0)
+    expect = 0.5 * np.array([1000, 2000, 1000, 1000]) / 16 + 0.5 * 800 / 4
+    assert np.allclose(merged[:, 0, 3], expect)
 
 
 def test_vignette_gain_is_multiplied_and_flippable():
@@ -106,7 +107,8 @@ def test_camera_pose_and_projection():
     assert np.isclose(pr["u"][2], 60.0)
 
 
-def test_blend_point_colours_single_photo_and_weights():
+def test_blend_point_colours_single_photo_and_weights(monkeypatch):
+    monkeypatch.setattr(b.colour, "SHADING", False)
     cal = {
         "R": np.eye(3),
         "t": np.zeros(3),
@@ -293,7 +295,8 @@ def test_recolour_scan_auto_neutral_is_the_same_for_every_chunk(monkeypatch):
     chunked = col.recolour_scan(points, {}, [], ".", Q=np.eye(3), scale=0.5,
                                 neutral="auto", chunk_size=2)[0]
     assert np.array_equal(whole, chunked)
-    assert whole[0, 0] > whole[0, 2] and whole[3, 2] > whole[3, 0]
+    w = whole.astype(int)
+    assert w[3, 2] - w[3, 0] > w[0, 2] - w[0, 0]      # the halves keep their difference
 
 
 def _pb_bytes(field, payload):
@@ -333,3 +336,68 @@ def test_parse_datasequence_scales_photo_camera_focal_only(tmp_path):
 
     raw = b.parse_datasequence_proto(str(path), focal_scale=1.0)
     assert np.allclose(raw["cameras"][1]["P"], raw["cameras"][1]["P_stored"])
+
+
+def test_fit_highlights_keeps_hue_and_whitens_overexposure():
+    out = np.array([[300.0, 150.0, 100.0],      # too bright in red only
+                    [400.0, 420.0, 380.0],      # brighter than white overall
+                    [120.0, 60.0, 30.0]])       # in range: unchanged
+    fit = b.colour.fit_highlights(out)
+    assert fit.max() <= 255.0 + 1e-3
+    r, g, bl = fit[0]
+    assert r > g > bl                           # still orange, not clipped to pink
+    assert np.allclose(fit[1], 255.0)
+    assert np.allclose(fit[2], out[2])
+
+
+def test_neutral_clipped_greys_only_sensor_clipped_pixels():
+    img = np.zeros((4, 1, 3), dtype=np.uint16)
+    img[:3, 0, 0] = [1000, 1200, 900]           # well below saturation
+    img[:3, 0, 1] = [4039, 4039, 4039]          # clipped
+    img[:3, 0, 2] = [2000, 4039, 3000]          # green clipped
+    rgb = img[:3].astype(np.float32).transpose(1, 2, 0) * np.array([1.1, 1.0, 1.9], np.float32)
+    out = b.colour.neutral_clipped(rgb, img, {})
+    assert np.allclose(out[0, 0], rgb[0, 0])
+    assert np.allclose(out[0, 1], out[0, 1].max())
+    assert np.allclose(out[0, 2], out[0, 2].max())
+    # an HDR merge in mid-exposure units saturates 4x higher
+    out = b.colour.neutral_clipped(rgb, img, {"_sat_scale": 4.0})
+    assert np.allclose(out, rgb)
+
+
+def test_tone_shoulder_leaves_midtones_and_compresses_highlights():
+    out = np.array([[100.0, 100.0, 100.0], [255.0, 255.0, 255.0], [1000.0, 800.0, 600.0]])
+    t = b.colour.tone_shoulder(out, knee=200.0)
+    assert np.allclose(t[0], out[0])
+    assert 200.0 < t[1, 0] < 255.0
+    assert t[2] @ [0.2126, 0.7152, 0.0722] < 255.0     # luminance always fits
+    assert t[2, 0] > t[2, 1] > t[2, 2]
+
+
+def test_auto_neutral_gains_greys_white_surfaces_despite_a_coloured_one():
+    cm = np.array([[0.9, -0.1, 0.0], [-0.05, 0.8, -0.1], [-0.1, 0.0, 0.85]])
+    grey_cam = np.ones(3) @ np.linalg.inv(cm)          # camera colour the matrix turns grey
+    cast = np.array([1.15, 1.0, 0.85])                 # the light's colour cast
+    rng = np.random.default_rng(0)
+    walls = grey_cam * cast * rng.uniform(600, 900, (800, 1))
+    door = grey_cam * cast * np.array([0.5, 1.0, 0.6]) * rng.uniform(150, 400, (1200, 1))
+    lamps = np.tile([4000.0, 1500.0, 6000.0], (40, 1))
+    cam = np.vstack([walls, door, lamps]) * rng.normal(1.0, 0.01, (2040, 3))
+    gains = b.colour.auto_neutral_gains(cam, cm, limit=np.inf)
+    assert gains[1] == 1.0
+    out = (walls * gains) @ cm
+    ratio = out.mean(axis=0) / out.mean(axis=0)[1]
+    assert np.allclose(ratio, 1.0, atol=0.02)          # the walls come out grey
+
+
+
+def test_photo_shading_gain_shape_and_unknown_camera():
+    g = b.colour.photo_shading_gain(2, 64, 48)
+    assert g.shape == (48, 64, 3) and np.all(g > 0.5) and np.all(g < 2.0)
+    assert np.allclose(b.colour.photo_shading_gain(9, 8, 6), 1.0)
+
+
+def test_auto_neutral_gains_stay_near_the_prior():
+    cam = np.tile([1.0, 1.0, 1.0], (100, 1)) * np.array([4.0, 1.0, 0.3])   # extreme cast
+    g = b.colour.auto_neutral_gains(cam, None, prior=(0.9, 0.97), limit=0.15)
+    assert np.isclose(g[0], 0.9 * np.exp(-0.15)) and np.isclose(g[2], 0.97 * np.exp(0.15))

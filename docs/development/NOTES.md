@@ -725,3 +725,51 @@ every overlapping pair; the median patch shift per pair is the offset.
 - Remaining 3-6 px could come from per-ring or per-scan differences; a
   per-scan fit from the overlaps is possible but not done.
 - Camera 4 (thermal) was not measured and is left at its stored value.
+
+### Dec 30 — highlights, HDR merge, colour shading and the colour-cast correction
+
+Four separate causes of colour problems in photo colouring, each measured on
+the reference scans and checked in before/after galleries of all 36 scans
+with photos.
+
+- **Clipped highlights.** The sensor clips at about 4039 in every plane.
+  After white balance a clipped pixel is roughly (4627, 4095, 7793), which
+  the colour matrix turns magenta; per-channel clipping to 0..255 then
+  shifts the hue of anything brighter than white.  Now: pixels whose raw
+  maximum is within 15% of 4000 fade to their brightest channel before the
+  matrix, colours over 255 are desaturated towards their luminance until
+  they fit, and a shoulder above 200 compresses the brightest tones.
+- **HDR merge.** Exposures are linear at about 1:4:16 (measured ratios
+  3.9-4.0 for mid-level pixels).  But in the brighter frame red and blue
+  read too high from about 2000-2500 levels (ratio to the next darker frame
+  4.2-9 instead of 4), and once any plane clips the others are unreliable.
+  The old per-plane switch at 3800 mixed exposures within a pixel and made
+  purple patches.  Now the whole pixel fades to the darker exposure as its
+  brightest plane goes from 1600 to 2400.  Note that the area around a
+  ceiling light can be beyond display range even in the darkest exposure
+  (dark x4 is white too): only the shoulder makes that range visible.
+- **Colour shading.** Each photo's colour drifts towards its edges and the
+  three cameras differ.  Fitted from overlaps: every photo of a scan
+  projected on its own onto a 10 m sphere (768 px wide), 9x9 box-blurred,
+  pixels with raw max < 3000 and all channels > 80; for each overlapping
+  pair, the difference of log(R/G), log(B/G) and log(G) is modelled as
+  f_cam(a) - f_cam(b), with f a polynomial in image position (1, x, y, x^2,
+  y^2, xy, r^4, x r^2, y r^2) per camera.  Robust (Huber) least squares with
+  a small ridge term (1e-4), because a colour gradient along elevation is
+  the same in every photo and cannot be seen from overlaps.  Trained on
+  scans 2, 8, 17, 22, 25, 33, 38, tested on 5, 20, 30, 40: median |R/G
+  mismatch| 3.78% -> 1.48%, |B/G| 2.25% -> 1.62%, |G| 5.08% -> 4.54%.
+- **Colour-cast correction.** The colour matrix maps camera (1,1,1) to
+  about (0.743, 0.706, 0.72), 5% red and 2% blue heavy, so a grey world
+  before the matrix comes out pink; the magenta highlights had partly hidden
+  this.  Grey world over the whole scene also fails when one coloured
+  surface dominates (seq33, a green door).  Near-white surfaces work for
+  most scenes but fail on cream tiles (seq30 went cyan) and make sunlit
+  streets orange (seq38, seq40).  The resulting gains on 11 scans cluster
+  around (0.86-0.94, 1, 0.93-1.02) with outliers at (0.55, 1, 1.43) for
+  seq30 and (1.14-1.17, 1, 0.59-0.61) for the street scans, so the result is
+  limited to +-0.15 (log) around (0.90, 1, 0.97).  seq30 is still uncertain
+  (pinkish tiles; its sister scan seq25 shows the same tiles as pinkish).
+  The scanner's own white balance alone, or the old fixed neutral
+  (0.86, 1, 1.024), both come out clearly pink or inconsistent.
+
