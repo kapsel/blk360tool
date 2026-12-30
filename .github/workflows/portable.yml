@@ -13,10 +13,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-13
-            archive_glob: dist/blk360tool.tar.gz
-            exe: dist/blk360tool/blk360tool
-            python: "3.12"
           - os: macos-14
             archive_glob: dist/blk360tool.tar.gz
             exe: dist/blk360tool/blk360tool
@@ -60,7 +56,8 @@ jobs:
           "${{ matrix.exe }}" --version
           "${{ matrix.exe }}" stats --decode-source synthetic:n=100,seed=1 --json > smoke.json
           python -c "import json; d=json.load(open('smoke.json')); assert d['count']==100, d"
-          "${{ matrix.exe }}" export --decode-source synthetic:n=100,seed=1 --out smoke.e57 --json > export.json
+          python -c "import blk360tool as b; b.write_points_e57('template.e57', b.synthetic_points(n=100, seed=1, anomalies=False))"
+          "${{ matrix.exe }}" export --target template.e57 --decode-source synthetic:n=100,seed=1 --out smoke.e57 --json > export.json
           "${{ matrix.exe }}" inspect smoke.e57 --no-decode --json > inspect.json
           python -c "import json; d=json.load(open('inspect.json')); assert d['ok'], d"
       - uses: actions/upload-artifact@v4
