@@ -10,6 +10,8 @@ def read_varint(b, i):
     v = 0
     shift = 0
     while True:
+        if i >= len(b):
+            raise ValueError("truncated varint")
         byte = b[i]
         i += 1
         v |= (byte & 0x7F) << shift

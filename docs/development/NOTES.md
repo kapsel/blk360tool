@@ -47,7 +47,7 @@ No converter yet. This file is the resume point; `README.md` has the rules.
   2π. `datasequence_24.proto` (38,139 B) = seq 24, station entries
   (timestamps + counts), f13 = repeated station/calibration blocks
   (float arrays; the old "0x0e/0x0f region" was inside float arrays),
-  device info (serial 3503859, firmware v2.1.0/v2.1.1, Linux 4.4.221),
+  device info (serial number, firmware v2.1.0/v2.1.1, Linux 4.4.221),
   calibration angles (π, π/4, π/2, …), f18="SetUp015". Metadata only —
   no point-data encoding parameters found.
 - Oracle: `/tmp/oracle.npz` (regenerable from smallest E57 via pye57;
@@ -140,7 +140,7 @@ Derived artefacts saved (regenerable, gitignored):
   `rowIndex` (0–2755), `columnIndex` (0–5399).
   Prototype carries first-point values for X/Y/Z only:
   (-28.016628, 13.213839, 8.0094099); other prototype fields empty.
-- Sensor: `BLK360 G1`, serial `3503859`, firmware `2.1.1`, hardware `V1`.
+- Sensor: `BLK360 G1`, serial number (left out here), firmware `2.1.1`, hardware `V1`.
 - `blk360:imu`: sequenceNumber 24, imuEntry 1769, timestamp 1793797756,
   8 stations, 50 Hz raw samples, `sampleTimeFine` 10 kHz.
 - `colour` section follows `imu` (thermal variant differs here — not yet diffed).
@@ -773,3 +773,567 @@ with photos.
   The scanner's own white balance alone, or the old fixed neutral
   (0.86, 1, 1.024), both come out clearly pink or inconsistent.
 
+
+### Jan 1 — photo calibration fully used; sRGB output; thermal range
+
+From here on, scanner A is the one behind the 33 reference files and scanner B
+the one behind scan 4504 (sequence 1525).
+
+Every item of the photo cameras' calibration (datasequence field 13) was
+checked against the raw photos and the reference exports.  Measured on all
+33 reference scans of scanner A (150k random coloured points of each
+reference E57, coloured by us from the same XYZ, so geometry errors are left
+out) and, as a secondary check, on scanner B (sequence 1525).
+"Overlap agreement" is the median |log difference| of the same point seen by
+two photos, per photo pair and 4x4 image cell (robust to texture).
+
+- **Photo planes.**  The four JPEG planes are R, G, B, G: planes 1 and 3
+  have the same level (medians 56/56, 540/549) and are the two green sites of
+  the 2592x1944 sensor (the 1296x972 photo is one value per 2x2 cell).  Plane
+  3 was thrown away; averaging both greens lowers green noise by 25% (ratio
+  0.755 of pixel-to-pixel noise in flat areas, 24 photos) and the pair
+  disagreement of single points from 8.57% to 8.02%.
+- **Black level.**  The photos have no pedestal: dark areas reach 0, and
+  between exposures `e(4t) = 3.94..3.97 e(t) + c` with |c| < 2 levels in the
+  dark frame.  Nothing to subtract globally.
+- **Column table (13.1.2.6, 2592 bytes).**  One byte per sensor column,
+  13..17, a smooth dome (14 at the edges, 16 in the middle) with a period-4
+  pattern; the stored photo column j covers bytes 2j and 2j+1.  The column
+  pattern of the photos (high-passed column means, averaged over 6-48
+  photos per camera) follows it with r = +0.35..+0.48 and a slope of about
+  one level per unit in dark frames, in the stored orientation (reversed:
+  r < 0); with a quadratic trend removed the slope is 0.7-1.1 at every
+  signal level, so it is an additive per-column offset.  Subtracting the
+  table (minus its mean) lowers the column stripe level of dark frames
+  (cam 1 1.93 -> 1.89, cam 2 1.46 -> 1.36, cam 3 0.89 -> 0.84 levels);
+  scanner B's frames improve with their own table (1.40 -> 1.35) and
+  get worse with the other scanner's (1.40 -> 1.43), so it is per unit.  No
+  measurable change in point colours (HDR merged photos keep shadows in the
+  bright frame).  Used: `column_offsets`, `COLUMN_OFFSETS`.
+- **Vignetting grid (13.1.2.7).**  A table over the stored (sensor)
+  pixels, per colour channel.  Sampled at the stored column (flip_x for the
+  mirrored image the projector uses) and per channel, it beats the earlier
+  use (green grid only, in the mirrored orientation, plus the fitted
+  `PHOTO_SHADING`) on the reference colours and on overlap agreement in G
+  without any fitted term (33 scans): G disagreement 6.66% (mirrored) ->
+  6.27% (stored), its spatial part 4.00% -> 3.46%, dE 10.82 -> 10.42.  Its red/green and blue/green ratios (up to
+  +15% red, -9% blue at the edges) are real colour shading: dropping them
+  raises R/G disagreement from 1.98% to 3.88%.  y-flip and rot180 are worse.
+  The earlier finding (Dec 30) that the per-channel grid makes overlaps worse
+  came from sampling it in the mirrored orientation.  A small residual
+  (`PHOTO_SHADING`, refitted on top of the grid, every term within 3%) still
+  helps: on 16 scans not used for the fit, target RMSE 24.18 -> 24.04,
+  R/G disagreement 2.10% -> 1.58%.
+- **Lens model (13.1.2.4).**  Confirmed as used: the stored map goes from
+  pixel to ray, projection uses its inverse.  Pair disagreement of single
+  points (misregistration shows here) on 5 scans: inverse 6.99%, no lens
+  model 7.18%, the map applied the other way 7.53%.
+- **HDR merge.**  Exposure ratios between neighbouring frames stay 3.9-4.0
+  in every plane up to about 3950 levels and only break at the clip (binned
+  by the brighter frame's value, 13 scans).  The earlier fade from 1600 to
+  2400 gave away the brighter, less noisy frame too early; now 3000 to 3600
+  (`HDR_SATURATION`, `HDR_SOFT`); a fade from 3200 to 3600 measured dE
+  10.67 -> 10.53 and G disagreement 5.68% -> 5.60%.  Merged
+  photos are expressed in the position's metered exposure (entry field 7.4)
+  and the single-exposure choice uses it too.
+- **Colour matrix 4th row/column (13.1.2.9)** = (-0.0219, -0.0194, -0.0217)
+  and 1.5, identical on both scanners.  Tried as an offset after the matrix
+  (in photo units, 1024..16380 per unit: dE 10.67 -> 11.1..27.5; after the
+  exposure normalisation: 10.94..12.04) and as weights of the second green
+  plane (10.67 -> 10.76).  All worse; not used, meaning open.
+- **13.1.2.5 (16 floats: nine 0, three 1, three 0, 0.65)**: the same for all
+  cameras of both scanners.  As an HDR threshold (0.65 x 4095 = 2662) it is
+  no better than the measured one; not used, meaning open.
+- **Output encoding.**  The reference colours are sRGB-encoded and
+  normalised per scan: fitting `255 * srgb(k * linear)` to them leaves RMSE
+  16-35 against 36-79 for our linear output, and `k * median luminance` is
+  0.166 on every scan (coefficient of variation 5.5%; reference median
+  output 100-116 of 255).  Our output was linear with a fixed scale.  Now:
+  exposure so the median luminance is `MID_GREY` = 0.166, then the sRGB
+  curve (`OUTPUT = "srgb"`, `encode_output`), fixed once per scan.
+- **Neutral (auto white balance).**  The reference gains equal our
+  unlimited grey estimate raised to a strength below 1 when few colours are
+  near grey (strength 0.06-1.0, e.g. seq24 0.48: log ratio 0.39).  Our
+  estimate with the strength taken from the share of the brighter half of
+  the colours within 0.08 of grey, `(share - 0.08) / 0.47` clipped to 0..1,
+  tracks the reference strength with rms 0.14 (2-fold cross-validated 0.16-
+  0.17); it replaces the fixed +-0.15 clamp: dE 10.67 -> 9.47 (clamp) with
+  the reference's own gains at 9.09.
+- **Thermal palette range.**  The references span the 2nd..98th percentile
+  of the raw values the scan's points receive: that rule gives their range
+  within about 100 raw units on 32 of 33 scans (seq 29 is off: a few points
+  at 25624-27272).  Mean |dRGB| of thermal colours against the references
+  81.3 -> 22.4 (20.1 with the references' own range; the rest is frame pose
+  and selection); points mapped to black 43% -> 3%.  Scanner B's
+  frames (27260..29245) all fell below the old fixed range.
+- **Entry fields** (see PROTO_COVERAGE.md): interrupted scans (field 1 = 4)
+  are scans (seq 5 converts, 6,793,080 points; seq 11 and 40 give a clear
+  error), the emissivity comes from field 7.13.2, the column table is read
+  as bytes (`column_table`), `roll_deg`/`fade` are renamed, photos that
+  cannot be decoded (seq 17 has one) are skipped with a warning instead of
+  failing the whole colouring.
+
+Result on the 33 reference scans (library, `hdr=True, auto_neutral=True`, as
+lumen360 calls it): RMSE 50.84 -> 23.83, mean CIEDE2000 18.00 -> 8.73,
+median 17.26 -> 6.95 (32 scans; seq 17 could not be coloured before),
+after a per-scan affine fit 24.97 -> 21.85; overlap agreement G 5.68% ->
+5.54%, R/G 1.58% -> 1.48%, B/G 1.76% -> 1.67%, single-point pair
+disagreement 8.57% -> 7.73%.
+
+### 2027-01-01 - Scanner calibration from the capture itself
+
+Until 0.2.3, `c0` and the six range offsets `B` were constants fitted to scan
+1771 of scanner A.  On scanner B they gave cones (`c0` off by
+127.73 degrees, ranges by 65 to 80 mm).  Both now come from the capture; the
+formulas are in FORMAT.md.  None of their numbers is fitted.
+
+**How it was found.**
+
+- Outside the field of view (beta 248 to 284 degrees) both scanners see a
+  strong, near, fixed surface in every turn: the scanner's own base.  Using
+  the fitted `B` of each scan its distance is the same in all scans to about
+  0.1 mm, while `B` moves by 17 mm (about -2 mm per degree on type 8's first
+  float).  So the base measures `B`.
+- Searching for the averaging window that makes `A*mean(U)+B` constant over 32
+  scans: whole scan, upper edge 4.683185 rad, lower edge 4.38318 rad (from
+  mode 2), that is beta -1.9 to -1.6 rad.  The constants are then the two
+  stored distances (mode 0) and, for modes 1 and 2, these minus 2048*A times
+  the stored steps.  Windows on part of the scan miss by 0.2 to 0.8 mm,
+  because the base reading drifts by about 25 ticks during a scan.
+- `c0 + z` (z = stored mirror zero) is about 0.4353 rad and follows the mean
+  mirror speed of the scan with correlation 0.98: a clock delay.  Delay 230825
+  ticks (stored) times speed leaves, by kind of average (std over 32 scans):
+  median speed 91 urad, mean over the point records 53 urad, line through the
+  encoder entries of the same span 17 urad, line through all entries
+  0.000004 urad.
+
+**Accuracy against the 33 targets** (same row and column, points that are
+alone in their cell):
+
+| | median of scan medians | worst 95th percentile | largest | `c0` rms | `B` rms |
+|---|---|---|---|---|---|
+| scan 1771 constants | 7.0 mm | 15.4 mm | 32.9 mm | 0.31 mrad | 8.0 mm |
+| metadata model (`auto_calibration`) | 0.57 mm | 7.2 mm | 32.8 mm | 0.27 mrad | 0.46 mm |
+| stored constants | 0 | 0.95 um | 5.5 um | 4e-12 rad | 0.31 um |
+
+Nothing was fitted, so these are also the errors for a new scan.  The 0.31 um
+is the rounding of `RANGE_A` (1.4e-8).  The field-of-view mask used the scan
+1771 `c0` for every scan; with the scan's own, target cells that we do not
+produce fall from 16448 to 135 over the 33 scans.
+
+**Scan 1579** was treated as anomalous (68 mm fit residual).  It is not: its
+first grid row holds no valid point and the target numbers rows from the first
+row that does, so the fit compared neighbouring scan lines.  With a shift of
+one row it matches to 1.4 um.  `fit_scan_calibration` does not handle this.
+
+The table above is the single-offset geometry (`geometry="single_offset"`).
+
+**Two geometries.**  The targets of scanner A use one mirror offset per scan and
+an ideal mirror.  The export of scanner B (scan 4504, made by other software)
+does not.  It keeps the single shots: all 6,298,718 points pair one to one with
+raw shots by time.  A separate study in the same clean-room setup found that it follows the
+local mirror speed (delay 230748), a beam tilt and a beam offset of 6.64 mm.
+Checked again with separate code and completed to a full reflection model with
+the stored numbers only (FORMAT.md): mirror angle, axis tilt and the change of
+path before the mirror (up to 9.4 mm) were missing.  Residual directions:
+0.20 urad along the mirror turn and 0.18 urad across it (1.48 MAD).  Other signs or a delay on the
+head angle are worse by a factor 200.  The 14.2 % of pairs that the
+study found one shot off came from its pairing rule, not from the scanner.
+
+Library output against that export, same shot, no alignment, nothing fitted:
+
+| scan 4504 | sideways median / p95 | 3D median / p95 | range median | range spread | nearest neighbour median / p95 |
+|---|---|---|---|---|---|
+| mirror model | 0.018 / 0.078 mm | 4.7 / 15.1 mm | +0.22 mm | 6.9 mm | 3.4 / 12.6 mm |
+| single offset | 10.3 / 16.5 mm | 12.6 / 21.9 mm | +0.06 mm | 7.6 mm | 6.7 / 18.8 mm |
+| old constants | metres | metres | -75.5 mm | 9.5 mm | 984 / 4116 mm |
+
+The export smooths ranges over neighbouring shots and mirror turns (own shot
+about 0.27, direct neighbours 0.07 each), so single-shot noise stays in the 3D
+and range columns.
+
+**The mirror model on scanner A, without an export.**  The head turns 2.5 degrees
+more than half a turn, so both mirror faces see two strips of the scene.  With
+the mirror model the faces agree better than with the single offset in 15 of
+the 16 scans with enough common surface (median mismatch 0.81 against
+3.80 mm).  The exception is scan 3115 (4.35 against 1.55 mm).  Free deviations from the stored
+values come out near zero: index +0.016 +- 0.013 mrad, beam -0.06 +- 0.04,
+mirror angle +0.019 +- 0.005, beam offset -0.2 +- 0.2 mm.  The index also
+settles the two delays: with 230825 for single shots it would be -0.145 mrad.
+230825 belongs to the formula with the mean speed.
+
+**Ranges.**  Three terms, in the export of scanner B:
+
+- Drift.  The export follows the base through the scan; without it the
+  difference runs from -1.8 to +1.7 mm, with it it stays within 0.6 mm.
+- Cyclic error.  The two stored 32-point tables, period 8192 ticks (1.87 m),
+  up to +-5.8 mm.  Corrected ranges put through one smoothing kernel
+  match the export to 2.32 mm (held-out half, robust sigma), without the tables
+  to 3.87 mm.  Raw data of scanner A agree: a wrong range makes
+  large flat surfaces wavy, and there the tables appear with a factor of 1.01
+  (1 expected; 31 scans weighted by points, 0.93 +- 0.06 over the 14 best).
+  With the phase shifted by quarter cycles it is -0.57, +0.08 and -0.73.
+  Comparing neighbouring shots of opposite parity, which sees only the small difference
+  of the two tables, gave -0.40 +- 0.09 where -1 was expected: inconclusive, scene effects
+  are as large.
+- Signal strength.  What is left depends on `S`: about +1 to +2 mm below 44,
+  -3 mm at 53 to 59, -3.5 to -4.5 mm above 70, the same in modes 0 and 1 and in both halves of the
+  scan to about 0.5 mm (1.1 at worst).  Taking it out lowers 2.33 to 1.5 mm.  No stored value gives
+  the curve, and 18 numbers fitted to one export are not applied.
+
+**Default.**  The mirror model, because both scanners support it.  It differs
+from the targets of scanner A on purpose, by 9.6 mm in the median (largest 95th
+percentile 21.6 mm).  The beam offset alone is 9.4 mm (6.64 up and forward).
+Use the single offset to reproduce those files.
+
+**Left open.**
+
+- The signal-strength term, and the remaining 1.5 mm against the smoothed
+  export.
+- On scanner A the two faces want an axis tilt 0.26 +- 0.03 mrad smaller than
+  the stored 1.12 mrad (0.39 in scan 3115, which explains most of its
+  mismatch).  The cause is unknown.  The stored value is used.
+- Why there are two delays 77 ticks apart.
+- Photo colours and panoramas use the new points as they are; the change of up to about
+  1 cm was not checked against the photos.
+- Two scanners and one single-shot export only.  A capture without record 7 or
+  without a visible base falls back to the constants with a warning.
+
+### Jan 2 — ranges: what the newer export does to them
+
+The export of scan 4504 (scanner B) agreed with us in direction but not in range:
+6.9 mm of scatter.  Its rule is now known, FORMAT.md has it.  Differences
+ours minus export, the same shot, all 6.3 million shots (last two rows: 200,000
+of them, drawn at random), no alignment:
+
+| ranges | median | robust sigma | 95th percentile |
+|---|---|---|---|
+| library before | +0.22 mm | 6.93 mm | 15.1 mm |
+| default now (new phase of the cyclic table) | +0.28 mm | 6.92 mm | 15.1 mm |
+| signal term only | +0.07 mm | 6.73 mm | 15.0 mm |
+| smoothing only | -0.38 mm | 1.50 mm | 3.2 mm |
+| `range_smoothing=True` (both) | +0.05 mm | 0.11 mm | 1.21 mm |
+| both, only the export's points as neighbours | +0.05 mm | 0.09 mm | 0.50 mm |
+| the same in the export's chunks of 120 turns | +0.05 mm | 0.09 mm | 0.41 mm |
+
+**How it was found.**
+
+- *Single shots first.*  1579 shots have no neighbour within reach, so the
+  export shows their single-shot range.  It is met to 0.0006 mm when
+  the cyclic table counts from the base reading instead of from range zero.  That change is now the
+  default.  It uses stored numbers only and changes ranges by up to 0.7 mm.
+- *Signal term.*  The raw range of the base depends on `S` by 6 to 12 mm in every group on
+  both scanners.  The export's curve is that dependence, per group and block of turns.
+- *Smoothing.*  Not linear: a neighbour counts less the further its
+  range is off, with a Gaussian of width `3 s`.  Neighbours are turns and shot
+  numbers, not angles; gain mode, channel and the neighbour's `S` do not matter.
+  The step to other rows at -1.6 rad, the window, the widths and the chunks
+  each showed up as sharp changes in the residual.
+- On 46,639 shots whose base readings are known exactly the rule is right to
+  0.8 um in the median (81 % below 2 um), where smoothing moves them by up
+  to 19 mm.
+
+**Fitted numbers.**  Thirteen noise figures with their limits, the line
+`0.205 s - 0.33`, the 2 in `2 |sin beta|`, the bin counts, signal limits and block lengths.  All
+come from parts of this one export and were checked on all its shots, those
+parts included.
+There is no second export of this kind, so nothing shows that they hold
+for another scanner or software version.
+
+**Is the signal term real?**  Tested without any export, on raw data of all 34
+scans.  The same surface is often measured in two gain modes, or by both channels, in
+neighbouring shots; the ranges must agree.  Higher minus lower mode, mm, median of
+the 33 scans of scanner A (none of them used to find the rule), scanner B in
+brackets:
+
+| step | library before | new phase | export's rule | nearer to zero with the signal term |
+|---|---|---|---|---|
+| mode 0 to 1 | +0.85 (+0.80) | -1.02 (-0.32) | -4.44 (-2.57) | 0 of 33 scans |
+| mode 1 to 2 | +7.59 (+2.54) | +7.64 (+2.56) | +0.23 (-0.27) | 33 of 33 scans |
+
+Standard errors per scan are 0.1 to 0.45 mm.  Flat patches with bright and dark spots, 1 meaning the
+term is right and 0 that it is absent: mode 0 1.2, mode 1 0.7, mode 2 0.3 (median of scanner A; the
+middle 80 % of scans spread from 0.3 to 1.5 in mode 0 and from -0.7 to 2.2 in mode 2), but
+0.1 +- 0.3 and -0.9 +- 0.15 in modes 0 and 1 of scanner B.
+
+So part of it is real, and it mends the large step between modes 1 and 2 on both
+scanners.  As the export combines it with base distances and mode steps it
+makes the step between modes 0 and 1 worse on both.  Therefore it is not in the
+default.  It comes with the smoothing option, which is there to reproduce the export;
+`signal_ranges` switches it separately.
+
+**Does smoothing bring ranges closer to the truth?**  Tested without an export, by the
+session that merged this work.  The end of a scan sees two strips again that its start has seen, with
+other shots and the other side of the mirror turn.  Each early shot on a locally flat surface
+is compared with a plane through the 24 nearest late shots.  Spread (robust sigma) of the
+difference along the ray, median of 19 scans of scanner A:
+
+| ranges | spread |
+|---|---|
+| as measured | 6.2 mm |
+| smoothing only | 2.0 mm |
+| smoothing and signal term | 2.0 mm |
+
+Every scan gains, most by a factor of 3; 2923 (10.1 to 5.2), 3211 (11.9 to 8.1) and above all 3115 (11.0 to
+10.5) gain less, and there the patches themselves are rough.  A 20th scan, 1963, had one usable
+shot.  The signal term moves the median difference by 1 mm at most and does not change the spread,
+so this test is neutral on it.  For this reason `convert_sequence` smooths by default, with the signal term, because
+that is what the newer export does.  The low-level functions stay with the ranges as measured.
+
+**Left open.**
+
+- The channels disagree on surfaces by +6.3, +3.0 and +2.6 mm (modes 0, 1, 2;
+  scanner A, median) and +4.9, +4.7, +3.2 mm (scanner B), odd minus even, with and without the
+  signal term.  A base that depends on `S` (all samples), one distance for both
+  channels and no mode steps would bring all steps and channel differences
+  of the medians to 2 mm or less on both scanners, but it contradicts the stored distances and
+  steps and both kinds of export.  Not applied.
+- The cyclic tables make the channel difference vary less with range on scanner B
+  (2.1 to 1.6 mm) but more on three scans of scanner A (by 0.3 to 0.7 mm).
+- The order in which the export cuts samples of equal `S` into bins.  We share them
+  evenly, which costs 0.1 to 0.2 mm and is most of the remaining difference.
+- Which shots the export leaves out.  At middle heights "fewer than four of
+  eight neighbours within five sigma" fits 99.5 % of them but also 16 % of those
+  it keeps; near the cut-off below the scanner it fits few.  This makes most of the 95th percentile: 1.21 against 0.50 mm.
+- The window of blocks 3 to 10 is off by up to 100 turns (below 0.2 mm), and where
+  the limits 32 and 46 come from.
+
+### Jan 2 — photo and thermal cameras: the stored calibration was misread
+
+Photo colours sat about 20 mrad from where they belong.  The reading of the camera
+calibration was wrong, not its values; FORMAT.md, "Cameras", has the right one.
+Nothing is fitted.
+
+**Cause.**  Four errors, found by projecting the points of the reference files
+with every reading of the stored numbers (median distance to the best position,
+photo pixels; one pixel is 0.83 mrad):
+
+| reading | px |
+|---|---|
+| pose as camera axes and position, looking along -z, lens formula from ray to image | 0.9 |
+| same, lens formula applied backwards (as for points until now) | 11.7 |
+| same, no lens | 6.0 |
+| other sign of the horizontal / vertical image centre (no lens) | 37-46 / 25-47 |
+| position read as a world-to-camera translation (no lens) | 51-82 |
+
+The old code took the pose for a world-to-camera matrix with z forward.  That is
+right for the large terms and wrong for the small ones (up to 18 mrad), and put
+the camera 3 cm to the wrong side.  The focal factor 1.05 of Dec 30 compensated part
+of it, as did the panorama code, which applied the lens formula in the right direction
+but mirrored.
+
+**Superseded:** "stored focal length ~5% short" (Dec 30), the lens direction
+"confirmed" on Jan 1 from pair disagreement (measured with the wrong
+pose), and the `Q_EXACT` matrix of Dec 22.
+
+**Result**, median / 90th percentile of the shift in mrad.  References: their own
+colours.  Laser: intensity edges of the raw points, independent of any reference.
+Tiles without a clear match are left out, which favours the old code.
+
+| seq | references old | new | laser, `mirror_model` old | new | laser, `single_offset` new |
+|---|---|---|---|---|---|
+| 8 | 21.2 / 26.1 | 0.7 / 2.1 | 21.6 / 29.2 | 1.6 / 5.1 | 5.1 / 8.6 |
+| 14 | 17.1 / 25.0 | 0.5 / 1.7 | 15.5 / 27.7 | 1.6 / 4.8 | 8.2 / 13.6 |
+| 22 | 17.5 / 25.0 | 0.5 / 1.6 | 19.9 / 27.9 | 1.3 / 3.6 | 5.8 / 9.6 |
+| 24 | 20.4 / 25.5 | 0.6 / 2.1 | 22.0 / 28.9 | 1.4 / 4.0 | 4.4 / 8.7 |
+| 30 | 20.7 / 28.6 | 0.6 / 2.1 | 22.8 / 39.5 | 2.0 / 4.8 | 5.8 / 14.1 |
+| 35 | 22.4 / 31.0 | 0.5 / 1.7 | 25.1 / 32.8 | 1.3 / 3.2 | 1.8 / 5.9 |
+| 38 | 22.5 / 31.0 | 0.5 / 1.6 | 23.9 / 33.3 | 1.6 / 3.3 | 3.4 / 6.8 |
+| 39 | 22.8 / 30.8 | 0.6 / 1.6 | 23.2 / 33.0 | 1.4 / 3.8 | 2.4 / 5.1 |
+
+**The two geometries.**  With the mirror model the photos fit the laser at all ranges:
+medians of 1.3 to 2.5 mrad below 2 m, 1.1 to 1.8 beyond 5 m.  With the single offset
+they fit beyond 5 m (1.4 to 3.3) and are 4.7 to 9.0 mrad off below 2 m: that is the beam
+offset (6.64 mm) this geometry leaves out, not the cameras.  The reference files
+have the same misfit.  The camera numbers are stored apart from the mirror's, so
+this is independent support for the mirror model.
+
+**Colours** (33 scans, 150k points each): RMSE 23.6 -> 10.6, mean CIEDE2000
+8.67 -> 6.10, correlation of log brightness 0.885 -> 0.989.
+
+**Thermal.**  Same misreading, plus rows stored the other way up.  Points seen by
+one frame, coloured with the references' range and with their way of cutting positions to whole
+pixels, match exactly in 100, 100 and 99% of cases (seq 24, 38, 8).  Shift by range (<1.6, 1.6-3,
+3-6, >6 m) 9.0/2.8/1.6/3.7 -> 0.8/0.7/0.7/0.7 thermal pixels, which is their half
+pixel; mean colour difference 22.3 -> 15.2.  In overlaps the smallest distance from
+the frame centre explains 96% of the references' choices.  They also leave 1 to
+2% more points grey, perhaps an occlusion test.
+
+**Tuned settings**, tried again with aligned photos on all 33 scans: shading
+residual (also refitted on one half and tested on the other), feather, angle weight,
+exposure, neutral strength, highlight limits, HDR limits, vignetting, thermal
+percentiles.  None is clearly better, none was changed.  The largest error left is
+the estimate of the neutral colour: with the references' own gains mean
+CIEDE2000 would be 5.58.
+
+**Scanner B (scan 4504): open.**  Its camera numbers read the same way and
+neighbouring photos agree to 0.2-1.7 mrad, yet photos and laser disagree by 25 mrad
+(55 before).  The laser points disagree with each other: surfaces
+seen in both halves of the scan are 70 mrad apart at -52 degrees elevation, 32 at
+-28, 3 at -4 and 17 the other way at +20 (seq 38 of scanner A: 0 everywhere).  The export made by other software has the same
+defect, so its colours prove nothing here.  Two mirror angles and one photo
+azimuth (-17.9, +15.4, -3.3 mrad), fitted to this scan's photos as a diagnosis, bring the
+photo shift to 1.1 mrad (3.8 without the azimuth) and, as a check not used in the fit, close the seam between the halves from
+70/50/32/18 to 7.5/4.5/3/3 mrad.  So mirror and beam no longer match the stored
+calibration, by about a degree.  Why is not known.  Points move by 6 cm
+(median).  These angles come from a single scan and are NOT applied.
+
+### Jan 2 (later) — a scan that no longer matches its calibration
+
+Continues "Scanner B (scan 4504): open" above.  Code: `scan_alignment.py`.
+Geometry: FORMAT.md, "Agreement of the two halves, tilted mirror".
+
+**Cause.**  The mirror with its axis leans by 15.5 mrad (0.9 degrees) about the
+forward direction, against the laser and the cameras.  One number, constant during the
+scan.  Two independent measurements give it: the laser strips seen twice
+15.50 +- 0.09 mrad, the photos against the laser points 15.52 +- 0.02.  The two mirror angles
+fitted earlier (-17.9, +15.4) are this one number with opposite signs; that they differ by 2.5
+is the first open point below.
+
+Other causes, each fitted to the photo tiles of scan 4504 with the photo azimuth free.  Median distance
+left, all photos / photos left out of the fit:
+
+| cause | mrad |
+|---|---|
+| none | 23.9 |
+| photo azimuth only | 22.5 / 23.6 |
+| eccentric head encoder | 22.8 / 22.7 |
+| mirror encoder: zero and eccentricity | 18.3 / 20.2 |
+| scanner leans, the same all the time | 17.0 / 16.1 |
+| leans and moves steadily during the scan | 11.5 / 11.1 |
+| leans and jumps half way | 11.9 / 11.3 |
+| mirror not at 45 degrees | 12.0 / 12.1 |
+| mirror axis alone | 11.7 / 11.5 |
+| beam alone | 6.7 / 6.8 |
+| **mirror and axis lean as one piece (one number)** | **0.83 / 0.90** |
+| beam and axis free (two numbers) | 0.56 / 0.59 |
+
+Movement, or a change of the angles during the scan, on top of the last two gains nothing.
+Why the mirror leans (a knock, a loose mount) the data cannot say.
+
+**What a scan can determine.**  From the strips alone: the difference between axis and
+beam lean (`roll`), the mirror's 45 degrees (`side`), the beam's forward lean
+(`up_slope`), the mirror zero (`up`), closure of the head angle (`turn`).  Not
+from the strips: what beam and axis have in common, which lifts both halves alike, and
+whether a `roll` comes from the mirror or from the scanner tilting between start and end.
+Both need the photos (or large flat surfaces; scan 4504 is a garden and has none).
+
+**Check.**  The ends of the scan (0.22 rad of head turn each) become images of log
+intensity, 2 mrad per pixel; tiles of 90 mrad height are matched and five numbers fitted.
+Intensity only: range images gave false matches in scenes with few surfaces.
+1.5 s per scan, 3 s with a mismatch.  Values in mrad:
+
+| scans | result | roll | largest side / turn / up / up_slope |
+|---|---|---|---|
+| scanner A, 31 scans | ok | mean -0.16, sd 0.31, -0.61 to +0.65 | 0.77 / 0.80 / 0.25 / 1.26 |
+| scanner A, 480 | could not check: turned only 103 degrees | | |
+| scanner A, 964 | could not check: 5 tiles, 3 agree | (-0.11) | |
+| scanner B, 4504 | mismatch | 62.0 +- 0.4 | 0.73 / 0.25 / 0.01 / 0.95 |
+
+Limit: 3 mrad and 5 times the uncertainty.  That is 9 times the scatter of the roll and 2.4 times the
+largest other number on sound scans, and 2 cm at 10 m, 45 degrees down.  Scan 4504
+is 20 times above it.  The uncertainty of the roll includes the scatter between scans
+(0.35), which is larger than the formal error.
+
+The same scans with changes put into the data (33 with points, less 480: 32 scans):
+
+| change | ok | could not check | mismatch |
+|---|---|---|---|
+| cut off after 182.5 / 182.0 / 181.6 degrees | 30 / 29 / 26 | 2 / 3 / 6 | 0 |
+| 30 / 50 / 70% of the scene moved by up to 60 mrad | 31 / 18 / 5 | 1 / 14 / 27 | 0 |
+| end of another scan | 0 | 32 | 0 |
+| scanner turned at the end: 6 mrad up, 4 mrad about the vertical | 0 | 2 | 30 |
+| 12 mrad roll, 5 mrad up | 0 | 1 | 31 |
+| 30 mrad roll | 0 | 1 | 31 |
+
+Below 181.5 degrees nothing is said: at 181.0 one scan gave a false alarm.
+
+**Correction** (`--correct-alignment`, off by default).  The tilt is a quarter of the
+roll.  Done only if the roll is the only number above the limit.  Then ten
+photos, which play no part in the estimate, are compared with the corrected points, in the up direction only:
+a tilted mirror moves both halves up, a scanner that moved does not.  If they
+contradict it the points stay as they were; without usable photos the
+correction is made and the report says it is not confirmed.
+
+The photo fit has to allow for a movement at any moment of the scan.  A first version did not, and called
+12 of 72 simulated movements (real scans, the scanner tipped by 20 to 60 mrad at some
+moment) a tilted mirror, all of them near half or three quarters of the scan.  With it: none of 71.  The
+share of the tilt that the photos ask back is 0.63 to 1.16 if the scanner moved and 0.07 on scan 4504.  On
+sound scans they ask for 0.2 +- 0.9 mrad (largest 3.1), so they are not used below 6 mrad.
+Limits: under 0.4 confirmed, over 0.55 contradicted.  Then tried on 72 new cases
+(other scans, moments and tilts): 60 movements gave 59 contradicted, 1 undecided; 12 tilted mirrors
+gave 11 confirmed, 1 undecided.
+
+Scan 4504, judged on data not used for the estimate:
+
+| | before | after |
+|---|---|---|
+| photos against laser points, median | 23.9 mrad | 2.4 mrad |
+| strip 2, tilt from strip 1 (15.49), sideways | 15.8 mrad | 0.5 mrad |
+| strip 1, tilt from strip 2 (15.41), sideways | 24.4 mrad | 0.9 mrad |
+| above -15 degrees, tilt from below (15.61), sideways | 10.2 mrad | 0.7 mrad |
+| below -15 degrees, tilt from above (15.41), sideways | 30.8 mrad | 0.6 mrad |
+
+The photos are fully independent.  For the parts of the strips, the places to
+compare were found with a first rough value from both strips.  With the tilt from
+all strips, the range steps between the passes in the same direction (medians by
+strip and elevation) go from 18-226 mm to 9-20 mm.
+
+Points move by 54 mm in the median, 152 mm at 95%, 1.7 m at most (far points).  Number, rows, columns and
+intensity of the points stay the same.
+
+Sound scans: nothing is applied.  With an artificial tilt of 1, 2, -8, -15.5 and 25 mrad all 31
+are reported, and the tilt comes back within 0.2 mrad.  Two sound scans corrected by force
+with their own estimate (-0.07, -0.15 mrad) keep their range steps to 1 mm.  A
+correction wrongly derived for a sound scan (15.5 on 3115 and 964, -8 on 1387) is contradicted by the photos.
+
+**Open.**
+- The common lift of both halves is taken from the one-piece assumption.  On 4504
+  the photos want axis and beam lean to add up to -2.2 to -3.2 mrad instead of 0.  On
+  sound scans the same sum scatters around -0.85 by 0.87 (-2.7 to +1.7), so this is not clear
+  enough to correct.  Half of it is lift: heights may be off by 1 to 2 mm per metre.
+- Photo azimuth against laser on 4504: -3.0 mrad (sound scans +0.5 +- 0.26).
+  Real, shifts colours only, not corrected.
+- One scan of one damaged scanner.  Whether the tilt stays the same from scan to scan is not
+  known; each scan is measured anew.
+- A scanner that tips about the line through the strips only, by less than 24 mrad (6 mrad of
+  mirror tilt), cannot be told from a tilted mirror.  The same without photos.  The correction is then made on
+  request and the report says that it is not confirmed and wrong if the scanner moved.
+- A tilted mirror leaves a thin wedge near the start direction, steeply down, that was never scanned.
+
+### Jan 2 (later) — pink cast in scenes without grey
+
+Scan 4504 (a garden) came out pink: gravel (203, 167, 169).  Its strength is only 0.17
+(0.15 to 0.19 when estimated from fifths of the points), so the colours stayed close to
+the scanner's own white balance, which is pink (Dec 30).  The lowest strength in the 33
+reference scans is 0.33 (seq 24), the next 0.46.
+
+Now the missing part of the correction is taken from fixed gains, (0.8601, 1, 1.0242),
+the ones used when no estimate is asked for: `gains = estimate^s * fixed^((1-s)*k)`,
+with `k` falling from 1 at `s` = 0.20 to 0 at 0.40 (`NEUTRAL_FALLBACK`,
+`NEUTRAL_FALLBACK_RANGE`).
+
+Mean CIEDE2000 on the 33 references (100k points each, 25k for the variants; points the
+references leave black count in the variants):
+
+| variant | mean | worst scan | best scan |
+|---|---|---|---|
+| before | 6.320 | | |
+| filled in at every strength | 6.682 | +3.9 | -1.2 |
+| k from 0.25/0.05 or 0.30/0.10 | 6.320 | 0 | 0 |
+| k from 0.40/0.20 (used) | 6.301 | 0 | -0.63 |
+| k from 0.45/0.15 | 6.299 | 0 | -0.68 |
+| k from 0.50/0.20 | 6.297 | +0.07 | -0.78 |
+| k from 0.55/0.25 | 6.321 | +0.44 | -0.73 |
+| fixed gains only | 9.061 | | |
+
+So the references want the estimate wherever there is one; filling in everywhere would
+undo it.  With the final code and only points the references colour: mean CIEDE2000
+6.10 -> 6.08, RMSE 10.58 -> 10.55; seq 24 5.46 -> 4.83, the other 32 scans are
+identical.  The gravel of scan 4504 is now (185, 173, 164).
+
+Limits: seq 24 is the only reference scan the change touches, and there is no neutral
+reference for the garden, whose only export is dark and green with 18% of the points
+black.  The app's preview of scan 4504 does not change: it also sees the
+overcast sky, finds plenty of grey there (strength 1) and uses gains
+(0.94, 1, 0.87), so preview and export differ slightly in tone.

@@ -1,7 +1,7 @@
 """Raw capture metadata -> E57 XML template for raw-generated E57 files.
 
 The raw BLK360 capture side files contain the device/setup metadata, the exact
-GPS acquisition start/end timestamps, and the IMU tilt entry that the vendor
+acquisition start/end timestamps (Unix time, UTC), and the IMU tilt entry that the vendor
 E57 XML carries.  This module collects those values and injects them into the
 standard minimal E57 XML template from :mod:`blk360tool.e57write`, so a
 raw-generated E57 can be written with:
@@ -23,14 +23,16 @@ dataentry_*.proto
 datasequence_*.proto
     Device name/serial/firmware/setup via
     :func:`blk360tool.colour.parse_datasequence_proto`.  Top-level fields 2
-    and 3 are the scan start/end GPS timestamps (nested fields 1 = seconds,
-    2 = nanoseconds).  Field 15 / field 3 / field 6 carries the hardware
+    and 3 are the sequence start/end Unix timestamps (nested fields 1 =
+    seconds, 2 = nanoseconds).  Field 15 / field 3 / field 6 carries the hardware
     revision (e.g. ``V1``).
 
 Derived values
 --------------
-GPS -> Unix offset: ``315964782`` seconds (GPS epoch 315964800 minus the
-18 s GPS-UTC leap-second offset for these captures).
+Capture files store Unix time (UTC).  E57 ``dateTimeValue`` is GPS time, so
+``acquisitionStart``/``acquisitionEnd`` are the capture times minus
+``315964782`` seconds (GPS epoch 315964800 minus the 18 s GPS-UTC leap-second
+offset for these captures).
 
 ``gravityUp = (tiltX, -tiltY, sqrt(1 - tiltX^2 - tiltY^2))``
     True up direction in the scan point frame.
@@ -121,15 +123,15 @@ def _bytes_field(pb, field):
 
 
 def _parse_sequence_extras(path: str) -> dict:
-    """Read acquisition GPS start/end and hardware revision from datasequence."""
-    out = {"start_gps": None, "end_gps": None, "hardware": None}
+    """Read acquisition start/end (Unix time) and hardware revision."""
+    out = {"start_unix": None, "end_unix": None, "hardware": None}
     try:
         with open(path, "rb") as f:
             pb = core.parse_proto(f.read())
     except (OSError, ValueError):
         return out
 
-    for field, key in ((2, "start_gps"), (3, "end_gps")):
+    for field, key in ((2, "start_unix"), (3, "end_unix")):
         blob = _bytes_field(pb, field)
         if not blob:
             continue
@@ -404,11 +406,14 @@ def _derive_firmware(device: dict | None) -> str:
     return fw
 
 
-def _gps_to_unix(t) -> float | None:
-    if t is None:
-        return None
-    val = float(t) - GPS_TO_UNIX_OFFSET
-    return val if _plausible_unix(val) else None
+def _plausible_time(t) -> float | None:
+    """``t`` as float if it is a believable Unix time, else None."""
+    return float(t) if _plausible_unix(t) else None
+
+
+def _unix_to_gps(t) -> float | None:
+    """Unix time -> GPS time, the time base of E57 ``dateTimeValue``."""
+    return None if t is None else float(t) - GPS_TO_UNIX_OFFSET
 
 
 def _resolve_metadata(raw_dir: str = "raw", seq: int | None = None,
@@ -486,13 +491,14 @@ def _resolve_metadata(raw_dir: str = "raw", seq: int | None = None,
 
     scan_entry = scan_item.get("entry_id") if scan_item else scan_arg
     scan_timestamp = scan_item.get("timestamp") if scan_item else None
-    scan_timestamp_unix = _gps_to_unix(scan_timestamp)
+    scan_timestamp_unix = _plausible_time(scan_timestamp)
 
     # --- acquisition timestamps ------------------------------------------
-    # The datasequence f2/f3 timestamps match the vendor E57 acquisition
-    # start/end exactly; fall back to the scan dataentry timestamp.
-    start = _gps_to_unix(extras.get("start_gps"))
-    end = _gps_to_unix(extras.get("end_gps"))
+    # The datasequence f2/f3 timestamps, converted to GPS time, match the
+    # reference E57 acquisition start/end exactly; fall back to the scan
+    # dataentry timestamp.  start/end are Unix time here.
+    start = _plausible_time(extras.get("start_unix"))
+    end = _plausible_time(extras.get("end_unix"))
     source = "sequence" if (start is not None or end is not None) else None
     if start is not None and end is not None and end < start:
         end = None
@@ -611,8 +617,11 @@ def _resolve_metadata(raw_dir: str = "raw", seq: int | None = None,
         },
         "name": scan_name,
         "scanName": scan_name,
-        "acquisitionStart": start,
-        "acquisitionEnd": end,
+        # E57 time base (GPS seconds); the *Unix keys are the same instants.
+        "acquisitionStart": _unix_to_gps(start),
+        "acquisitionEnd": _unix_to_gps(end),
+        "acquisitionStartUnix": start,
+        "acquisitionEndUnix": end,
         "acquisitionDuration": acquisition_duration,
         "acquisitionSource": source,
         "imu_entry": imu_entry,
@@ -642,7 +651,8 @@ def inspect_raw_metadata(raw_dir: str = "raw", seq: int | None = None,
     Returns
     -------
     dict
-        Device/sensor fields, acquisition start/end Unix timestamps, parsed
+        Device/sensor fields, acquisition start/end (GPS time as in E57, and
+        Unix time under ``...Unix`` keys), parsed
         IMU tilt and derived gravity/pose quaternion, plus the resolved entry
         ids and setup name.
     """
@@ -844,8 +854,8 @@ def _add_thermal_extension(vc: ET.Element, info: dict, *, seq: int,
     _add_string(el, "encoding",
                 "Raw values are Lepton T-Linear centi-Kelvin.")
     _add_string(el, "displayFormula", "degC = value / 100 - 273.15")
-    _add_float(el, "sceneEmissivity",
-               float(info.get("scene_emissivity", 0.05)))
+    if info.get("scene_emissivity") is not None:
+        _add_float(el, "sceneEmissivity", float(info["scene_emissivity"]))
     raw_low = float(info.get("raw_low", 36067.0))
     raw_high = float(info.get("raw_high", 47296.0))
     _add_float(el, "displayLowC", raw_low / 100.0 - 273.15)

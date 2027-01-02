@@ -267,7 +267,12 @@ def find_target_e57(seq, scan, target_dir="target"):
 
 def auto_fit_calibration(raw_dir, seq=None, scan=None, target_dir="target",
                          allow_metadata=True, refine=False, scan_index=None):
-    """Fit scan calibration; use exact target fit if available, else metadata.
+    """Fit scan calibration to a target E57 if available, else compute it.
+
+    Without a target the calibration comes from the capture itself, see
+    :mod:`blk360tool.scanner_calibration`.  Only when the capture lacks the
+    stored constants is it estimated with the older metadata model, which was
+    fitted to one scanner.
 
     Returns a calibration dict (``range_a``, ``range_b``, ``beta_c0``,
     ``delta_beta``, residual/method info) or None if neither raw capture nor
@@ -286,6 +291,7 @@ def auto_fit_calibration(raw_dir, seq=None, scan=None, target_dir="target",
     if not os.path.exists(bin_path):
         return None
     target = find_target_e57(seq, scan, target_dir) if seq is not None else None
+    from .scanner_calibration import CALIBRATION_VERSION, calibrate_scan
     # Cache calibration per scan in cache dir (keyed by source mtime/size and
     # whether an exact target fit was available).
     import hashlib, json, tempfile
@@ -300,7 +306,7 @@ def auto_fit_calibration(raw_dir, seq=None, scan=None, target_dir="target",
             tgt_part = f"|{target}|{ts.st_size}|{ts.st_mtime_ns}"
         sig = (f"{os.path.abspath(bin_path)}|{bin_stat.st_size}|"
                f"{bin_stat.st_mtime_ns}{tgt_part}|refine={bool(refine)}|"
-               f"scan_index={scan_index}|v2")
+               f"scan_index={scan_index}|v3|{CALIBRATION_VERSION}")
         key = hashlib.sha256(sig.encode()).hexdigest()[:16]
         cache_path = os.path.join(cache_dir, f"calibration_{key}.json")
         if os.path.exists(cache_path):
@@ -329,10 +335,14 @@ def auto_fit_calibration(raw_dir, seq=None, scan=None, target_dir="target",
         fit["bin"] = bin_path
     elif allow_metadata:
         try:
-            from .auto_calibration import calibrate_from_raw_metadata
-            fit = calibrate_from_raw_metadata(bin_path, raw_dir=raw_dir,
-                                              seq=seq, scan=scan)
-            fit["method"] = "raw_metadata"
+            fit, notes = calibrate_scan(bin_path, raw_dir=raw_dir, seq=seq)
+            if fit["method"] == "legacy_constants":
+                from .auto_calibration import calibrate_from_raw_metadata
+                fit = calibrate_from_raw_metadata(bin_path, raw_dir=raw_dir,
+                                                  seq=seq, scan=scan)
+                fit["method"] = "raw_metadata"
+            if notes:
+                fit["warnings"] = notes
             fit["bin"] = bin_path
         except Exception:
             return None
@@ -392,14 +402,22 @@ def fit_calibration_from_files(bin_path, target_path=None, target_points=None,
     pays = type9_payloads(bin_path)
     enc = encoder_entries(bin_path)
     grid = scan_grid(os.path.splitext(bin_path)[0] + ".proto")
+    # Start from the scan's own calibration: it decides which cells are in
+    # the field of view and stands in for groups the target does not cover.
+    from .scanner_calibration import default_calibration, find_sequence_proto
+    base, _ = default_calibration(
+        bin_path, pays, enc, grid,
+        sequence_proto=find_sequence_proto(bin_path),
+        geometry="single_offset")
+    start = {"base_range_b": base["range_b"], "base_beta_c0": base["beta_c0"]}
     if refine:
         fit = refine_scan_calibration(
-            pays, enc, target_points, max_iter=refine_max_iter,
+            pays, enc, target_points, max_iter=refine_max_iter, **start,
             r_grid=grid["rows"], c_grid=grid["cols"], step=grid["step"])
     else:
         fit = fit_scan_calibration(
             pays, enc, target_points, r_grid=grid["rows"],
-            c_grid=grid["cols"], step=grid["step"])
+            c_grid=grid["cols"], step=grid["step"], **start)
     if scan_index is not None:
         fit["target_scan_index"] = int(scan_index)
     if target_path is not None:
@@ -495,16 +513,21 @@ def thermal_point_colours(xyz, seq, raw_dir, *, items=None):
         os.path.join(raw_dir, f"datasequence_{int(seq)}.proto"))
     entries = [d for d in _sequence_items(raw_dir, seq, items)
                if d.get("kind") == "thermal" and d.get("photo")]
-    rgb, seen = acl.thermal_colours(xyz, seq_proto, entries, raw_dir)
+    rng_info = {}
+    rgb, seen = acl.thermal_colours(xyz, seq_proto, entries, raw_dir, info=rng_info)
     info = {
         "mode": "thermal", "frames": len(entries),
         "coloured": int(seen.sum()),
         "points_total": int(len(xyz)),
-        "scene_emissivity": 0.05,
-        "raw_low": acl.THERMAL_RAW_LOW,
-        "raw_high": acl.THERMAL_RAW_HIGH,
+        "raw_low": rng_info.get("raw_low", acl.THERMAL_RAW_LOW),
+        "raw_high": rng_info.get("raw_high", acl.THERMAL_RAW_HIGH),
         "no_ir_colour": list(acl.NO_IR_RGB),
     }
+    # the emissivity the thermal camera was set to, as stored with the frames
+    emis = [d["photo"].get("scene_emissivity") for d in entries]
+    emis = [e for e in emis if e is not None]
+    if emis:
+        info["scene_emissivity"] = float(np.median(emis))
     return rgb, info
 
 
@@ -554,6 +577,11 @@ def photo_point_colours(xyz, seq, raw_dir, *, items=None, hdr=False,
         "gains": np.asarray(gains).tolist(),
         "positions": positions,
         "neutral_used": cinfo.get("neutral_used", [1.0, 1.0, 1.0]),
+        "neutral_grey_cluster_share": cinfo.get("neutral_grey_cluster_share", 0.0),
+        "neutral_strength": cinfo.get("neutral_strength", 0.0),
+        "neutral_fallback": cinfo.get("neutral_fallback", 0.0),
+        "scan_brightness_scale": cinfo.get("exposure", 1.0),
+        "output_encoding": acl.OUTPUT,
         "photo_pairs": int(len(positions)),
         "occlusion": bool(occlusion),
         "blend": bool(blend),
@@ -568,8 +596,28 @@ def convert_raw_capture(bin_path, *, seq=None, scan=None, raw_dir=None,
                         auto_neutral=False, apply_distortion=True,
                         occlusion=False, occlusion_tol=0.08,
                         photometric_profile=None, tune_to_target=None,
-                        grade=None):
-    """Decode/filter/colour a raw dataentry bin -> (points, report)."""
+                        grade=None, geometry=None, check_alignment=True,
+                        correct_alignment=False, range_smoothing=False,
+                        signal_ranges=None):
+    """Decode/filter/colour a raw dataentry bin -> (points, report).
+
+    What is missing from ``calibration`` is computed from the capture itself.
+    ``geometry`` is ``"mirror_model"`` (the default) or ``"single_offset"``;
+    see :mod:`blk360tool.scanner_calibration`.
+
+    ``check_alignment`` compares the two halves of the scan where they
+    overlap and warns when they do not match; the points stay as they are.
+    ``correct_alignment`` also estimates the mirror tilt behind such a
+    mismatch and removes it, if it is well determined and the photos do not
+    contradict it.  See :mod:`blk360tool.scan_alignment`; the result is in
+    ``report["alignment"]``.
+
+    ``range_smoothing`` averages each range with similar neighbours (off by
+    default).  ``signal_ranges`` makes the range offset follow the signal
+    strength; None means together with the smoothing, where the capture allows
+    it.  Both on comes close to one kind of reference export, see
+    :mod:`blk360tool.range_smoothing`.
+    """
     t0 = time.time()
     from .raw import (type9_payloads, encoder_entries, decode_payloads,
                       scan_grid)
@@ -593,20 +641,57 @@ def convert_raw_capture(bin_path, *, seq=None, scan=None, raw_dir=None,
             if i == 1 or i % 100 == 0 or i == n:
                 print(f"decode {i}/{n} payloads", file=sys.stderr, flush=True)
     grid = scan_grid(os.path.splitext(bin_path)[0] + ".proto")
-    pts = decode_payloads(
-        pays, enc, drop_isolated=drop_isolated,
-        range_a=cal.get("range_a"), range_b=cal.get("range_b"),
-        beta_c0=cal.get("beta_c0"), progress=prog,
-        r_grid=grid["rows"], c_grid=grid["cols"], step=grid["step"],
-    )
+    from .scanner_calibration import (default_calibration, find_sequence_proto,
+                                      read_stored_constants)
+    sequence_proto = find_sequence_proto(bin_path, raw_dir, seq)
+    cal, cal_notes = default_calibration(
+        bin_path, pays, enc, grid, calibration=cal, geometry=geometry,
+        sequence_proto=sequence_proto)
+    shift = ranges_done = None
+    if range_smoothing or signal_ranges:
+        from .range_smoothing import range_shifts
+        if progress:
+            print("smoothing ranges" if range_smoothing
+                  else "correcting ranges for signal strength",
+                  file=sys.stderr, flush=True)
+        shift, ranges_done = range_shifts(
+            pays, enc, cal, smoothing=range_smoothing, signal=signal_ranges)
+        cal_notes = cal_notes + ranges_done.pop("warnings")
+
+    def decode(with_cal):
+        return decode_payloads(
+            pays, enc, drop_isolated=drop_isolated,
+            range_a=with_cal.get("range_a"), range_b=with_cal.get("range_b"),
+            beta_c0=with_cal.get("beta_c0"), progress=prog,
+            mirror_model=with_cal.get("mirror_model"), range_shift=shift,
+            r_grid=grid["rows"], c_grid=grid["cols"], step=grid["step"],
+        )
+    alignment = None
+    if check_alignment or correct_alignment:
+        from .scan_alignment import decode_aligned
+        stored = None
+        if not cal.get("mirror_model"):
+            constants = read_stored_constants(bin_path, sequence_proto)
+            stored = constants and constants["mirror_model"]
+        pts, alignment, notes = decode_aligned(
+            decode, pays, enc, grid, cal, stored_model=stored,
+            correct=correct_alignment, raw_dir=raw_dir, seq=seq)
+        cal_notes = cal_notes + notes
+    else:
+        pts = decode(cal)
     report = {
         "bin": bin_path, "sequence": int(seq) if seq is not None else None,
         "scan": int(scan) if scan is not None else None,
         "decoded_points": int(len(pts["X"])),
         "calibration_fit": bool(fit_to or calibration),
     }
+    if alignment is not None:
+        report["alignment"] = alignment
+    if ranges_done:
+        report["ranges"] = ranges_done
     if cal:
-        keys = ("method", "range_a", "range_b", "beta_c0", "delta_beta",
+        keys = ("method", "geometry", "range_a", "range_b", "range_b_method",
+                "beta_c0", "beta_c0_method", "delta_beta",
                 "range_residual_rms_m", "beta_residual_rms_rad", "n_matched",
                 "residual_estimate", "beta_residual_estimate",
                 "confidence", "partial", "groups_defaulted", "warnings")
@@ -614,7 +699,7 @@ def convert_raw_capture(bin_path, *, seq=None, scan=None, raw_dir=None,
             k: (cal[k].tolist() if isinstance(cal.get(k), np.ndarray) else cal.get(k))
             for k in keys if k in cal
         }
-        warnings = []
+        warnings = list(cal.get("warnings") or []) + cal_notes
         if cal.get("method") == "raw_metadata":
             warnings.append(
                 "calibration estimated from raw metadata: range accuracy ~"

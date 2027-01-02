@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import blk360tool as b
 
@@ -44,13 +45,13 @@ def test_hdr_merge_uses_unsaturated_exposure():
     dark[:, 0, 1] = 100; mid[:, 0, 1] = 400; bright[:, 0, 1] = [1600, 4039, 2500, 4039]
     # pixel 2: mid and bright clipped in one plane -> dark
     dark[:, 0, 2] = 900; mid[:, 0, 2] = [3600, 4039, 3600, 3600]; bright[:, 0, 2] = 4039
-    # pixel 3: bright halfway into the fade -> half bright, half mid
-    dark[:, 0, 3] = 200; mid[:, 0, 3] = 800; bright[:, 0, 3] = [1000, 2000, 1000, 1000]
+    # pixel 3: bright halfway into the fade (3000..3600) -> half bright, half mid
+    dark[:, 0, 3] = 200; mid[:, 0, 3] = 800; bright[:, 0, 3] = [1000, 3300, 1000, 1000]
     merged = b.hdr_merge([dark, mid, bright])
     assert np.allclose(merged[:, 0, 0], 100.0)
     assert np.allclose(merged[:, 0, 1], 100.0)
     assert np.allclose(merged[:, 0, 2], 900.0)
-    expect = 0.5 * np.array([1000, 2000, 1000, 1000]) / 16 + 0.5 * 800 / 4
+    expect = 0.5 * np.array([1000, 3300, 1000, 1000]) / 16 + 0.5 * 800 / 4
     assert np.allclose(merged[:, 0, 3], expect)
 
 
@@ -77,6 +78,147 @@ def test_vignette_gain_is_multiplied_and_flippable():
     copied = b.mirror_calibrations({1: cal})[1]
     assert copied is not cal
     assert np.array_equal(copied["vignette_grid"], grid)  # grid not mirrored
+
+
+def _stored_camera(elevation=-35.0, tangential=0.004):
+    """A photo camera as the capture stores it: 5 cm out from the head axis,
+    looking outwards (along its own -z) and down, with small misalignments."""
+    e = np.radians(elevation)
+    look = np.array([-np.cos(e), np.sin(e), tangential])
+    look /= np.linalg.norm(look)
+    y = np.array([0.002, 0.003, 1.0])              # roughly sideways
+    z = -look
+    x = np.cross(y, z)
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    pose = np.eye(4)
+    pose[:3, :3] = [x, y, z]
+    pose[3, :3] = 0.05 * look + [0.0, 0.0, 0.001]
+    P = np.zeros((4, 4))
+    P[0, 0], P[1, 1] = 1.87, 2.49
+    P[2] = [0.03, -0.025, -1.0, -1.0]
+    P[3, 2] = -2.0
+    dist = np.array([0.9, -0.6, -0.004, 0.006, 0.7, 0.7, 0.0, 0.0, -2.0, 1.0])
+    return pose, P, dist
+
+
+def _scan_point(head, azimuth):
+    """Head frame (Y', Z', X') -> scan frame."""
+    turned = np.array([head[2], head[0], head[1]])
+    return b.rot_z(azimuth) @ turned
+
+
+def test_stored_camera_pose_is_axes_and_position_in_the_head():
+    pose, P, dist = _stored_camera()
+    R, t, Pm = b.colour.camera_model(pose, P)
+    assert np.isclose(np.linalg.det(R), -1.0)           # photos are stored mirrored
+    cal = {"R": R, "t": t, "P": Pm, "f4_distortion": dist}
+    W, H = 1296, 972
+    for az in (0.0, 0.7, 4.0):
+        R_wc, t_wc = b.camera_pose(cal, az)
+        # 2 m in front of the camera on its optical axis: the principal point
+        ahead = _scan_point(pose[3, :3] - 2.0 * pose[2, :3], az)
+        # and off the axis, by hand
+        x, y = 0.21, -0.17
+        off = _scan_point(pose[3, :3] + 3.0 * (x * pose[0, :3] + y * pose[1, :3]
+                                               - pose[2, :3]), az)
+        behind = _scan_point(pose[3, :3] + 2.0 * pose[2, :3], az)
+        pr = b.project_points(np.array([ahead, off, behind]), R_wc, t_wc, Pm, W, H,
+                              distortion=dist)
+        assert pr["inside"].tolist() == [True, True, False]
+        assert np.allclose(pr["z"][:2], [2.0, 3.0])
+        assert np.isclose(pr["u"][0], W / 2 * 1.03) and np.isclose(pr["v"][0], H / 2 * 0.975)
+        xd, yd = b.lens_bend(np.array([x]), np.array([y]), dist)
+        assert np.isclose(pr["u"][1], W / 2 * (1 + 1.87 * xd[0] + 0.03))
+        assert np.isclose(pr["v"][1], H / 2 * (1 + 2.49 * yd[0] - 0.025))
+    # level view: the camera looks a quarter turn behind the head azimuth
+    aim = _scan_point(-pose[2, :3], 0.0)
+    assert np.isclose(np.arctan2(aim[1], aim[0]), -np.pi / 2, atol=0.01) and aim[2] < 0
+
+
+def test_frames_stored_upside_down_flip_rows_only():
+    pose, P, _ = _stored_camera(elevation=0.0)
+    up, down = b.colour.camera_model(pose, P), b.colour.camera_model(pose, P, flip_rows=True)
+    assert np.isclose(np.linalg.det(down[0]), 1.0)
+    pts = np.array([_scan_point(pose[3, :3] + 3.0 * (0.1 * pose[0, :3] + 0.2 * pose[1, :3]
+                                                     - pose[2, :3]), 0.3)])
+    a, c = (b.project_points(pts, *b.camera_pose({"R": R, "t": t}, 0.3), Pm, 160, 120)
+            for R, t, Pm in (up, down))
+    assert np.isclose(a["u"][0], c["u"][0]) and np.isclose(a["v"][0] + c["v"][0], 120.0)
+    assert np.isclose(P[2, 1], -0.025)                  # the input is left alone
+
+
+def test_mirrored_photos_with_mirrored_cameras_give_the_same_colours():
+    pose, P, dist = _stored_camera()
+    R, t, Pm = b.colour.camera_model(pose, P)
+    rng = np.random.default_rng(5)
+    grid = 1.0 + np.linspace(0.0, 1.0, 32)[None, :, None] * np.ones((24, 1, 3))
+    cams = {1: {"R": R, "t": t, "P": Pm, "f4_distortion": dist, "vignette_grid": grid}}
+    yy, xx = np.mgrid[0:243, 0:324]
+    img = np.stack([500 + 2 * xx + yy, 400 + xx, 300 + 3 * yy, 420 + xx]).astype(np.uint16)
+    d = rng.uniform([-0.25, -0.2], [0.25, 0.2], (500, 2))
+    pts = np.array([_scan_point(pose[3, :3] + 2.0 * (x * pose[0, :3] + y * pose[1, :3]
+                                                     - pose[2, :3]), 1.1) for x, y in d])
+    metas = [{"cam_id": 1, "azimuth": 1.1, "width": 324, "height": 243}]
+    kw = dict(solve_gains=False, neutral=None, exposure=2e-4)
+    one = b.blend_point_colours(pts, metas, cams, [img], **kw)[0]
+    two = b.blend_point_colours(pts, metas, b.mirror_calibrations(cams),
+                                [img[:, :, ::-1]], **kw)[0]
+    assert one.max() > 60 and np.ptp(one[:, 0]) > 20
+    assert np.array_equal(one, two)
+    back = b.mirror_calibrations(b.mirror_calibrations(cams))[1]
+    assert np.allclose(back["R"], R) and np.allclose(back["P"], Pm)
+    assert not back["_mirrored"]
+
+
+def test_panorama_and_points_use_the_same_projection():
+    from blk360tool.panorama import _pano_project_dirs
+    pose, P, dist = _stored_camera()
+    R, t, Pm = b.colour.camera_model(pose, P)
+    cams = {1: {"R": R, "t": t, "P": Pm, "f4_distortion": dist}}
+    rng = np.random.default_rng(3)
+    d = rng.normal(size=(20000, 3))
+    d /= np.linalg.norm(d, axis=1)[:, None]
+    depth = rng.uniform(0.7, 8.0, 20000)
+    for cal in (cams[1], b.mirror_calibrations(cams)[1]):
+        idx, u, v = _pano_project_dirs(d.astype(np.float32), {"azimuth": 0.9}, cal, 1296, 972,
+                                       b.Q_EXACT, -1.0, depths=depth)
+        pr = b.project_points(d * depth[:, None], *b.camera_pose(cal, 0.9), Pm if cal is cams[1]
+                              else cal["P"], 1296, 972, distortion=cal["f4_distortion"])
+        both = np.intersect1d(idx, np.flatnonzero(pr["inside"]))
+        k = np.searchsorted(idx, both)
+        assert both.size > 500
+        assert np.allclose(u[k] + 0.5, pr["u"][both], atol=0.01)
+        assert np.allclose(v[k] + 0.5, pr["v"][both], atol=0.01)
+
+
+def test_rays_far_outside_the_frame_do_not_fold_back_into_it():
+    # a lens formula with a pole near r = 0.96, as one real camera has
+    dist = np.array([-0.93, -0.535, 0.0027, -0.0021, 0.59, -1.075, 0.0, 0.0, -0.78, 0.22])
+    P = np.zeros((4, 4))
+    P[0, 0], P[1, 1], P[2, 0], P[2, 1] = 1.88, 2.51, 0.023, 0.05
+    r = np.linspace(0.0, 5.0, 2001)
+    pts = np.stack([r, np.zeros_like(r), np.ones_like(r)], axis=1)
+    raw = b.lens_bend(r, np.zeros_like(r), dist)[0]
+    assert (np.abs(1.88 * raw[r > 1.0] + 0.023) < 1.0).any()       # the formula folds back
+    pr = b.project_points(pts, np.eye(3), np.zeros(3), P, 1296, 972, distortion=dist)
+    assert pr["inside"][r < 0.5].all() and not pr["inside"][r > 0.6].any()
+
+
+def test_image_positions_are_pixel_edges_and_colours_come_from_centres(monkeypatch):
+    monkeypatch.setattr(b.colour, "SHADING", False)
+    monkeypatch.setattr(b.colour, "OUTPUT", "linear")
+    cal = {"R": np.eye(3), "t": np.zeros(3),
+           "P": np.array([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])}
+    img = np.zeros((4, 100, 100), dtype=np.uint16)
+    img[:, 50, 60] = 200
+    # the centre of pixel (60, 50) is at u = 60.5, v = 50.5 of 100
+    pts = np.array([[0.21, 0.01, 1.0], [0.21 - 0.02, 0.01, 1.0]])
+    metas = [{"cam_id": 1, "azimuth": 0.0, "width": 100, "height": 100}]
+    rgb = b.blend_point_colours(pts, metas, {1: cal}, [img], Q=np.eye(3), head_sign=1.0,
+                                colour_matrix=np.eye(3), white_balance=(1.0, 1.0, 1.0),
+                                scale=1.0, solve_gains=False, neutral=None)[0]
+    assert rgb[0].tolist() == [200, 200, 200] and rgb[1].tolist() == [0, 0, 0]
 
 
 def test_vignette_gain_uses_green_channel_unless_per_channel():
@@ -109,6 +251,7 @@ def test_camera_pose_and_projection():
 
 def test_blend_point_colours_single_photo_and_weights(monkeypatch):
     monkeypatch.setattr(b.colour, "SHADING", False)
+    monkeypatch.setattr(b.colour, "OUTPUT", "linear")
     cal = {
         "R": np.eye(3),
         "t": np.zeros(3),
@@ -118,6 +261,7 @@ def test_blend_point_colours_single_photo_and_weights(monkeypatch):
     img[0] = 100
     img[1] = 200
     img[2] = 50
+    img[3] = 200          # second green plane
     points = np.array([[0.0, 0.0, 1.0], [0.45, 0.0, 1.0]])
     metas = [{"cam_id": 1, "azimuth": 0.0, "width": 100, "height": 100,
               "exposure": 1}]
@@ -324,8 +468,14 @@ def test_parse_datasequence_scales_photo_camera_focal_only(tmp_path):
     path = tmp_path / "datasequence_7.proto"
     path.write_bytes(_pb_varint(1, 7) + _pb_bytes(13, entries))
 
+    # the stored focal lengths are used as they are ...
+    assert b.colour.PHOTO_FOCAL_SCALE == 1.0
     seq = b.parse_datasequence_proto(str(path))
-    s = b.colour.PHOTO_FOCAL_SCALE
+    assert np.allclose(np.diag(seq["cameras"][1]["P"])[:2], [1.8, 2.4])
+    assert np.allclose(seq["cameras"][1]["pose_stored"], np.eye(4))
+    # ... unless a factor is asked for
+    s = 1.05
+    seq = b.parse_datasequence_proto(str(path), focal_scale=s)
     for cid in (1, 2, 3):
         cal = seq["cameras"][cid]
         assert np.allclose(np.diag(cal["P"])[:2], [1.8 * s, 2.4 * s])
@@ -401,3 +551,210 @@ def test_auto_neutral_gains_stay_near_the_prior():
     cam = np.tile([1.0, 1.0, 1.0], (100, 1)) * np.array([4.0, 1.0, 0.3])   # extreme cast
     g = b.colour.auto_neutral_gains(cam, None, prior=(0.9, 0.97), limit=0.15)
     assert np.isclose(g[0], 0.9 * np.exp(-0.15)) and np.isclose(g[2], 0.97 * np.exp(0.15))
+
+
+def _f6_table(byte_values):
+    """A calibration column table (one byte per sensor column)."""
+    return np.asarray(byte_values, dtype=np.uint8)
+
+
+def test_column_offsets_from_the_calibration_table():
+    # 8 sensor columns -> 4 photo columns; pairs (14,14) (16,16) (15,15) (13,15)
+    cal = {"column_table": _f6_table([14, 14, 16, 16, 15, 15, 13, 15])}
+    f = b.colour.column_offsets(cal)
+    assert np.allclose(f, [-0.75, 1.25, 0.25, -0.75])
+    assert b.colour.column_offsets(cal, width=5) is None
+    assert b.colour.column_offsets({}) is None
+    img = np.full((4, 2, 4), 10, dtype=np.uint16)
+    out = b.colour.remove_column_offsets(img, cal)
+    assert np.allclose(out[0, 0], [10.75, 8.75, 9.75, 10.75])
+    assert b.colour.remove_column_offsets(img[:, :, :3], cal) is not None
+
+
+def test_mirrored_calibrations_use_the_vignetting_grid_at_the_stored_column(monkeypatch):
+    monkeypatch.setattr(b.colour, "SHADING", False)
+    monkeypatch.setattr(b.colour, "OUTPUT", "linear")
+    grid = np.ones((24, 32, 3))
+    grid[:, :16, 0] = 2.0          # left half of the stored image: red gain 2
+    cal = {"R": np.eye(3), "t": np.zeros(3),
+           "P": np.array([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]]),
+           "vignette_grid": grid}
+    img = np.full((4, 100, 100), 100, dtype=np.uint16)
+    pts = np.array([[-0.5, 0.0, 1.0], [0.5, 0.0, 1.0]])     # left / right in the image
+    metas = [{"cam_id": 1, "azimuth": 0.0, "width": 100, "height": 100}]
+    kw = dict(Q=np.eye(3), head_sign=1.0, colour_matrix=np.eye(3),
+              white_balance=(1.0, 1.0, 1.0), scale=1.0, solve_gains=False, neutral=None)
+    plain = b.blend_point_colours(pts, metas, {1: cal}, [img], **kw)[0]
+    # the mirrored copy turns image and projection, so the points keep their
+    # stored column and with it their gain
+    mirrored = b.blend_point_colours(pts, metas, b.colour.mirror_calibrations({1: cal}),
+                                     [img[:, :, ::-1]], **kw)[0]
+    assert plain[0, 0] == 200 and plain[1, 0] == 100
+    assert np.array_equal(mirrored, plain)
+    assert np.all(plain[:, 1:] == 100)
+
+
+def test_srgb_output_puts_the_median_at_mid_grey(monkeypatch):
+    monkeypatch.setattr(b.colour, "SHADING", False)
+    monkeypatch.setattr(b.colour, "OUTPUT", "srgb")
+    cal = {"R": np.eye(3), "t": np.zeros(3),
+           "P": np.array([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])}
+    img = np.full((4, 100, 100), 500, dtype=np.uint16)
+    img[:, :, 50:] = 125                                    # right half 4x darker
+    pts = np.array([[-0.2, 0.0, 1.0], [-0.1, 0.0, 1.0], [0.3, 0.0, 1.0]])
+    metas = [{"cam_id": 1, "azimuth": 0.0, "width": 100, "height": 100}]
+    info = {}
+    rgb = b.blend_point_colours(pts, metas, {1: cal}, [img], Q=np.eye(3), head_sign=1.0,
+                                colour_matrix=np.eye(3), white_balance=(1.0, 1.0, 1.0),
+                                solve_gains=False, neutral=None, info=info)[0]
+    mid = round(255 * float(b.colour.srgb_encode(b.colour.MID_GREY)))
+    assert np.all(np.abs(rgb[:2].astype(int) - mid) <= 1)       # the median grey
+    dark = round(255 * float(b.colour.srgb_encode(b.colour.MID_GREY / 4)))
+    assert np.all(np.abs(rgb[2].astype(int) - dark) <= 1)
+    assert np.isclose(info["exposure"], b.colour.MID_GREY / 500.0)
+    # a fixed exposure is used as given
+    rgb2 = b.blend_point_colours(pts, metas, {1: cal}, [img], Q=np.eye(3), head_sign=1.0,
+                                 colour_matrix=np.eye(3), white_balance=(1.0, 1.0, 1.0),
+                                 solve_gains=False, neutral=None,
+                                 exposure=info["exposure"] / 2)[0]
+    assert rgb2[0, 0] < rgb[0, 0]
+
+
+def test_auto_neutral_gains_are_partial_without_a_clear_grey(monkeypatch):
+    monkeypatch.setattr(b.colour, "NEUTRAL_FALLBACK", None)
+    cm = np.eye(3)
+    rng = np.random.default_rng(1)
+    # scattered colours, no surface near any single grey: low share -> weak correction
+    cam = np.exp(rng.normal(0.0, 0.6, (2000, 3))) * 500
+    info = {}
+    g = b.colour.auto_neutral_gains(cam, cm, info=info)
+    full = b.colour.auto_neutral_gains(cam, cm, full_share=0)
+    assert info["neutral_strength"] < 1.0
+    assert np.isclose(np.log(g[0]), info["neutral_strength"] * np.log(full[0]))
+    # a clear white wall with a cast: full correction
+    wall = np.tile([1.2, 1.0, 0.8], (2000, 1)) * rng.uniform(400, 800, (2000, 1))
+    info = {}
+    g = b.colour.auto_neutral_gains(wall, cm, info=info)
+    assert info["neutral_strength"] == 1.0
+    assert np.isclose(g[0], 1 / 1.2, rtol=0.01) and np.isclose(g[2], 1 / 0.8, rtol=0.01)
+
+
+def test_auto_neutral_gains_fall_back_to_fixed_gains_without_grey(monkeypatch):
+    cm = np.eye(3)
+    rng = np.random.default_rng(1)
+    fixed = np.asarray(b.colour.NEUTRAL_FALLBACK)
+    # no grey at all: the fixed gains, apart from the little the estimate adds
+    cam = np.exp(rng.normal(0.0, 0.6, (4000, 3))) * 500
+    info = {}
+    g = b.colour.auto_neutral_gains(cam, cm, info=info)
+    full = b.colour.auto_neutral_gains(cam, cm, full_share=0)
+    s = info["neutral_strength"]
+    assert s < b.colour.NEUTRAL_FALLBACK_RANGE[0]
+    assert np.isclose(info["neutral_fallback"], 1 - s)
+    assert np.allclose(np.log([g[0], g[2]]),
+                       s * np.log([full[0], full[2]]) + (1 - s) * np.log(fixed))
+    # enough grey: the fallback must not change anything
+    grey = np.exp(rng.normal(0.0, 0.01, (1600, 3))) * [600, 500, 400]
+    cam = np.vstack([grey, np.exp(rng.normal(0.0, 0.6, (2400, 3))) * 500])
+    info = {}
+    with_fallback = b.colour.auto_neutral_gains(cam, cm, info=info)
+    assert b.colour.NEUTRAL_FALLBACK_RANGE[1] < info["neutral_strength"] < 1.0
+    assert info["neutral_fallback"] == 0.0
+    monkeypatch.setattr(b.colour, "NEUTRAL_FALLBACK", None)
+    assert with_fallback == b.colour.auto_neutral_gains(cam, cm)
+
+
+def test_undecodable_photos_are_skipped(monkeypatch, tmp_path):
+    import blk360tool.colour as col
+    good = np.full((4, 6, 8), 100, dtype=np.uint16)
+
+    def batch(paths):
+        raise RuntimeError("one bad file")
+
+    def single(path, **_kw):
+        if path.endswith("dataentry_2.bin"):
+            raise RuntimeError("corrupt")
+        return good.copy()
+    monkeypatch.setattr(col, "decode_jpeg12_batch", batch)
+    monkeypatch.setattr(col, "decode_jpeg12", single)
+
+    def entry(eid, az, exp):
+        return {"entry_id": eid, "photo": {"cam_id": 1, "azimuth": az, "exposure": exp,
+                                           "white_balance_r": 1.0, "white_balance_b": 1.0}}
+    entries = [entry(1, 0.0, 100), entry(2, 0.0, 400), entry(3, 0.0, 1600),   # mid broken
+               entry(4, 1.0, 400)]
+    with pytest.warns(UserWarning, match="dataentry_2.bin"):
+        metas, images = col._decode_photo_batches(entries, str(tmp_path), hdr=True)
+    assert len(metas) == 2 and len(images) == 2
+    # the broken bracket is merged from its dark and bright frames, in mid units
+    assert metas[0]["_sat_scale"] == 4.0
+    assert np.allclose(images[0], 100.0 / 16 * 4.0)        # bright frame / 16, x (400 / 100)
+    entries[3]["entry_id"] = 2                                              # single, broken
+    with pytest.warns(UserWarning):
+        metas, images = col._decode_photo_batches(entries[3:], str(tmp_path), hdr=False)
+    assert metas == [] and images == []
+
+
+def _pb_fixed32(field, value):
+    import struct
+    return bytes([field << 3 | 5]) + struct.pack("<f", value)
+
+
+def test_parse_dataentry_classifies_by_entry_type(tmp_path):
+    # a scan that was cut short (completion code 4) is still a scan
+    scan = tmp_path / "dataentry_480.proto"
+    scan.write_bytes(_pb_varint(1, 4) + _pb_varint(2, 1) + _pb_varint(3, 100) + _pb_varint(4, 5))
+    d = b.colour.parse_dataentry_proto(str(scan))
+    assert d["kind"] == "scan" and d["complete"] is False and d["completion_code"] == 4
+
+    cam = _pb_varint(1, 2) + _pb_fixed32(4, 1.5) + _pb_varint(11, 100)
+    f7 = (_pb_varint(3, 3) + _pb_varint(4, 100) + _pb_bytes(6, cam) + _pb_varint(7, 92)
+          + _pb_fixed32(11, 4.0) + _pb_bytes(13, _pb_varint(1, 2) + _pb_fixed32(2, 0.95)))
+    photo = tmp_path / "dataentry_7.proto"
+    photo.write_bytes(_pb_varint(1, 2) + _pb_varint(2, 2) + _pb_varint(3, 7) + _pb_varint(4, 5)
+                      + _pb_bytes(7, f7))
+    d = b.colour.parse_dataentry_proto(str(photo))
+    assert d["kind"] == "photo" and d["complete"] is True
+    p = d["photo"]
+    assert p["cam_id"] == 2 and p["exposure"] == 100
+    assert p["exposures_per_position"] == 3 and p["metered_exposure"] == 100
+    assert p["exposure_ratio"] == 4.0
+    assert p["scene_emissivity"] == 0.95 and p["emissivity_code"] == 2
+    assert "fade" not in p and "roll_deg" not in p
+
+
+def test_parse_datasequence_reads_the_column_table_as_bytes(tmp_path):
+    table = (np.arange(2592) % 5 + 13).astype(np.uint8)
+    M = np.eye(4, dtype="<f4").tobytes()
+    cal = _pb_bytes(2, M) + _pb_bytes(3, M) + _pb_bytes(6, table.tobytes())
+    path = tmp_path / "datasequence_7.proto"
+    path.write_bytes(_pb_varint(1, 7) + _pb_bytes(13, _pb_bytes(1, _pb_varint(1, 1) + _pb_bytes(2, cal))))
+    seq = b.parse_datasequence_proto(str(path))
+    got = seq["cameras"][1]["column_table"]
+    assert got.dtype == np.uint8 and np.array_equal(got, table)
+
+
+def test_thermal_range_follows_the_scene():
+    import blk360tool.colour as col
+    rng = np.random.default_rng(0)
+    cold = rng.uniform(27000, 29000, 10000)            # all below the old fixed range
+    lo, hi = col.thermal_range(cold)
+    assert 27000 <= lo < 27200 and 28800 < hi <= 29000
+    rgb = col.thermal_palette(cold, lo, hi)
+    assert (rgb.max(axis=1) == 0).mean() < 0.05       # not black
+    assert col.thermal_range([]) == (col.THERMAL_RAW_LOW, col.THERMAL_RAW_HIGH)
+    lo, hi = col.thermal_range(np.full(50, 30000.0))
+    assert hi - lo == 100.0
+
+
+def test_single_exposure_uses_the_metered_photo():
+    import blk360tool.colour as col
+
+    def entry(eid, exp, metered=None):
+        return {"entry_id": eid, "photo": {"cam_id": 1, "azimuth": 0.0, "exposure": exp,
+                                           "metered_exposure": metered}}
+    # metered exposure is the brightest of the bracket here, not the middle one
+    batches = col.photo_batches([entry(1, 100, 1600), entry(2, 400, 1600), entry(3, 1600, 1600)])
+    assert [e["entry_id"] for e in batches[0][1]] == [3]
+    batches = col.photo_batches([entry(1, 100), entry(2, 400), entry(3, 1600)])
+    assert [e["entry_id"] for e in batches[0][1]] == [2]

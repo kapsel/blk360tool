@@ -50,7 +50,8 @@ optional `ffmpeg` can be bundled with `--ffmpeg`. See `packaging/README.md`.
 
 - `blk360tool.core` / `filters.py` — E57 inspection, comparison and point-cloud stats/filters
 - `blk360tool.colour` / `image_io.py` / `panorama.py` — photo projection, PNG/tone helpers, panorama stitching and depth grids
-- `blk360tool.raw` / `auto_calibration.py` / `target_filter.py` — type-9 decoder, calibration and approximate target-hole surrogate
+- `blk360tool.raw` / `scanner_calibration.py` / `target_filter.py` — type-9 decoder, calibration from the capture itself and approximate target-hole surrogate (`auto_calibration.py` is the older metadata model)
+- `blk360tool.scan_alignment` — do the two halves of a scan agree; correction for a tilted mirror
 - `blk360tool.registration` / `registration_global.py` — pairwise ICP and global overlap/pose-graph registration
 - `blk360tool.cli` / `commands.py` — parser/entry point and command implementations (re-exported for compatibility)
 - `blk360tool.proto`, `tools.py`, `metadata.py`, `pano_extras.py`, `e57read.py`, `e57write.py`
@@ -141,7 +142,7 @@ scan (`blk360_seqNNN_scanMMMM.e57`, `_coloured.e57`, `.ply`, etc.).
 ### Sane defaults
 
 - `filter` / `convert`: preset **clean** (duplicates/intensity/far-cluster cleanup); use `--preset none` to skip.
-- `convert`: auto-calibration on (matching target fit if present, else metadata model), auto-colour on when ffmpeg and RGB photos exist, auto-neutral on, overlap gain solving on, metadata on, lens distortion on. Use `--no-colour`, `--no-auto-calibrate`, `--no-auto-neutral`, `--no-solve-gains`, `--no-metadata`, `--no-lens-distortion` to opt out.
+- `convert`: auto-calibration on (matching target fit if present, else the scan's own stored calibration), auto-colour on when ffmpeg and RGB photos exist, auto-neutral on, overlap gain solving on, metadata on, lens distortion on. Use `--no-colour`, `--no-auto-calibrate`, `--no-auto-neutral`, `--no-solve-gains`, `--no-metadata`, `--no-lens-distortion` to opt out.
 - `colour`: overlap gain solving, auto-neutral and lens distortion on by default.
 - `panorama`: 4096×2048, feather blending, overlap gains, auto-neutral, scan-depth parallax, lens distortion, thermal radiometric matching and tiled rendering (auto for large images) on by default.
 - `inspect`: page CRC-32C checksum verification on by default (`--no-checksums` to skip).
@@ -212,7 +213,7 @@ Public API highlights:
 - **Processing:** `point_stats`, `default_filter_config`, `apply_filters`,
   `apply_duplicate_policy`, `synthetic_points`, `compare_points`,
   `compare_e57`
-- **Raw pipeline:** `decode_payloads`, `iter_decode_payload_chunks`, `fit_scan_calibration`, `refine_scan_calibration`, `fit_calibration_from_files`, `fit_calibration_multiscan`, `calibrate_from_raw_metadata`, `convert_raw_to_e57`, `build_e57_template`, `auto_fit_calibration`
+- **Raw pipeline:** `decode_payloads`, `iter_decode_payload_chunks`, `fit_scan_calibration`, `refine_scan_calibration`, `fit_calibration_from_files`, `fit_calibration_multiscan`, `default_calibration`, `calibrate_scan`, `calibrate_from_raw_metadata`, `convert_raw_to_e57`, `build_e57_template`, `auto_fit_calibration`
 - **Registration / merge:** `icp_register`, `global_register_scans`, `merge_point_clouds`, `merge_point_clouds_streaming`, `merge_scans_global`, `register_and_merge_e57`
 - **Colour / thermal:** `recolour_points`, `recolour_scan`, `render_panorama`, `render_thermal_panorama`, `equirect_to_cubemap`, `equirect_to_stereographic`, `write_panorama_html`, `thermal_colours`, `lens_bend`, `lens_bend_inverse`, `undistort_image`, `undistort_jpeg12`,
   `alignment_correlation`, `blend_point_colours`, `seam_metric`,
@@ -318,11 +319,20 @@ Only `require_finite=True` is enabled by default.
 
 ## Colour alignment and seams
 
-- RGB JPEGs are mirrored in x relative to the calibrated projection; colours
-  are sampled with `u → W − 1 − u`; the vignetting grid is already in the
-  stored pixels' orientation and is not mirrored.
-- Calibration-frame → scan-frame rotation is the exact signed permutation
-  `Q_EXACT = [[0,-1,0],[0,0,-1],[1,0,0]]` (legacy `Q_FIT` via `--q-fit`).
+- The stored camera calibration is used as it is, without fitted numbers: the
+  pose is the camera's axes and position in the turning head, the lens
+  formula goes from the ray to the image.  `parse_datasequence_proto` turns
+  it into the usual `R p + t` with `z` forward (`camera_model`); the stored
+  matrices stay in `pose_stored` and `P_stored`.  On the 11 scans of
+  one scanner where this was measured, the photos then land on the points to about
+  one pixel.
+- RGB JPEGs are stored mirrored in x, and the calibration describes them that
+  way.  By default photo and calibration are mirrored together
+  (`mirror_calibrations`); using both as stored gives the same colours.  The
+  vignetting grid is always in the stored pixels' orientation.
+- Image positions count from the image edge: pixel `i` covers `i` to `i + 1`.
+- Head → scan rotation is the exact axis permutation
+  `Q_EXACT = [[0,1,0],[0,0,1],[1,0,0]]` (old fitted `Q_FIT` via `--q-fit`).
 - Vignetting grid values are **correction gains** (multiply, not divide):
   ~1 in the centre and >1 at corners. Only the green grid is applied, to all
   three channels (`vignette_gain(..., per_channel=True)` for the old
@@ -367,8 +377,17 @@ yellow–white); points not seen by any thermal frame use `(96, 96, 96)`.
   `panorama`, or the photo/thermal projection pipeline to colour raw points.
   Per-scan calibration can be fitted/refined against a target E57 (`calibrate`
   / `--fit-to` / `--auto-calibrate`, including multi-scan targets via
-  `--scan-index` and `calibrate --multi`) or estimated from raw metadata with
-  `calibrate --metadata-only`. Calibration reports include method, confidence,
+  `--scan-index` and `calibrate --multi`), but this is not needed: by default
+  it is computed from the capture (`calibrate --metadata-only` prints it).
+  `convert --geometry single_offset` gives the geometry of the older reference
+  exports instead of the full mirror model, see
+  [`docs/development/FORMAT.md`](docs/development/FORMAT.md).
+  `convert --range-smoothing` averages ranges over similar neighbours, as the
+  newer kind of export does; it is off by default there and on in
+  `blk360tool.sequence.convert_sequence`. Conversion warns
+  when the two halves of a scan do not match (a scanner that no longer matches
+  its calibration, or that moved); `convert --correct-alignment` removes the
+  error of a tilted mirror. Calibration reports include method, confidence,
   refinement before/after RMS and partial-fit group diagnostics.
 - **Target-like filter is approximate.** The optional `target-like` preset uses
   a pure-NumPy neighbourhood surrogate (range/intensity roughness, gap edges,

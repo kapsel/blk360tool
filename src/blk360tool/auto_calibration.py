@@ -1,5 +1,9 @@
 """Metadata-only per-scan RAW calibration (range B offsets and beta zero).
 
+Superseded by :mod:`blk360tool.scanner_calibration`, which computes both
+exactly from the capture and works for other scanners.  This model was fitted
+to one scanner; it is kept for captures without the stored constants.
+
 This module estimates the per-scan calibration used by
 :func:`blk360tool.raw.decode_payloads` without reading a target E57.  It uses
 only the raw capture side files and the small header of the dataentry

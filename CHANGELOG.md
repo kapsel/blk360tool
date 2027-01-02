@@ -4,6 +4,149 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Scans of other scanners came out cone-shaped, with ranges several
+  centimetres wrong: the mirror zero and the range offsets were constants
+  measured on one scan of one scanner.  Both are now computed for every scan
+  from constants and measurements stored in the capture
+  (`scanner_calibration`, `default_calibration`, `calibrate_scan`).  With
+  `geometry="single_offset"` the typical error against the reference exports
+  drops from 7 mm to below 0.001 mm.
+- Photo colours sat about 20 mrad (about 25 photo pixels, 4 cm at 2 m) away
+  from where they belong, in points, panoramas and previews.  The stored camera pose
+  was read the wrong way round, the vertical image centre had the wrong
+  sign, and for points the lens formula was applied backwards.  The stored
+  numbers are now used as they are, with nothing fitted; the photos land
+  on the points to about one pixel.  See "Cameras" in
+  docs/development/FORMAT.md.
+- Thermal colours had the same pose error (up to 9 thermal pixels close to
+  the scanner).  Points now fall on the pixel the reference exports use, to
+  half a pixel (the exports cut the position to a whole pixel).
+- Photos were sampled half a pixel off.
+- The cyclic range correction counted from range zero instead of from the raw
+  range of the scanner's base, an error of up to 0.7 mm (mirror model only).
+- The field-of-view mask ignored a given `beta_c0`.
+- The raw depth grid of panoramas ignored the grid size of the scan.
+
+### Added
+- Mirror-model geometry, the new default: the mirror angle is read from the
+  encoder at every shot, and the stored beam, mirror and axis errors, the
+  beam offset (6.64 mm), the cyclic range error and the range drift during the
+  scan are corrected.  `--geometry single_offset` (or `geometry=`) gives the
+  older geometry with one mirror offset per scan, as in the reference exports.
+  A calibration fitted to a target, or a given `beta_c0`, keeps using that.
+
+- Range smoothing: on in `convert_sequence` (`range_smoothing=False` gives the
+  ranges as measured), off by default in `convert_raw_capture`,
+  `convert_raw_to_e57`, `decode_from_raw` and `convert` (`range_smoothing=True`,
+  `--range-smoothing`).  It averages each range with similar neighbours and
+  keeps edges, like the newer of the two kinds of export.  Surfaces that a scan
+  sees twice then agree better, see docs/development/NOTES.md.  Against that export half of the ranges then agree within 0.09 mm
+  (before: 4.7 mm).  It also lets the range offset follow the signal strength;
+  `signal_ranges` (`--signal-ranges`, `--no-signal-ranges`) switches that
+  separately.  Functions: `range_shifts`, `smooth_ranges`; `decode_payloads`
+  takes the result as `range_shift`.  Adds 15 to 20 s per scan.
+- `camera_model` and `distort_rays`; `cal["pose_stored"]` holds the stored pose.
+- Alignment check (`scan_alignment`): conversion compares the two narrow strips
+  that a scan sees twice, at its start and at its end, and warns when they do not
+  match, because the scanner no longer matches its calibration or moved during the
+  scan.  On by default (`--no-check-alignment`, `check_alignment=False`), takes
+  about 1.5 s, leaves the points as they are; details in `report["alignment"]`.
+- `convert --correct-alignment` (`correct_alignment=True` in `convert_raw_capture`
+  and `convert_sequence`) estimates the mirror tilt behind such a mismatch
+  from the scan and removes it.  Refused when the mismatch is small, poorly
+  determined, of another kind, or when the photos contradict it.
+
+### Changed
+- `parse_datasequence_proto`: `cal["R"]`, `cal["t"]` and `cal["P"]` are now a
+  plain `R p + t` camera with `z` forward for the photo as stored, no longer the
+  stored matrices.  `Q_EXACT` is `[[0,1,0],[0,0,1],[1,0,0]]` and `camera_pose`
+  uses it by default; `project_points` returns positions counted from the
+  image edge.  Code that used these values directly must be adapted.
+- `PHOTO_FOCAL_SCALE` is 1.0.  The factor 1.05 of 0.2.2 only hid part of the
+  error above.
+- `mirror_calibrations` mirrors the whole camera; with a mirrored photo it
+  gives the same colours as the stored photo with the parsed calibration.
+- `convert_raw_capture`, `decode_from_raw`, `auto_fit_calibration` without a
+  target, `calibrate --metadata-only` and the raw depth grid of panoramas use
+  this calibration.  Target fits start from it.  Reports name the source in
+  `beta_c0_method` and `range_b_method`.  Captures without the stored constants
+  fall back to the old values, with a warning.  Decoding takes one more pass
+  (about 7 s for a full scan).
+
+### Changed
+- Photo colours of points are sRGB-encoded and exposed per scan: the
+  scene's median luminance is put at `MID_GREY` (0.166) and the sRGB curve
+  applied (`OUTPUT = "srgb"`, `encode_output`, `auto_exposure`), as in the
+  reference exports.  Before, colours were linear with a fixed scale, which
+  made shadows far too dark and left the brightness to the camera's metering.
+  `OUTPUT = "linear"` gives the old output (with `scale`).  Shadows and
+  mid-tones are noticeably brighter in previews and exports.
+- The vignetting grid stored with each photo camera is applied per colour
+  channel and at the stored pixel (`VIGNETTING = "calibrated"`); the fitted
+  `PHOTO_SHADING` is now a small residual on top of it (every term within
+  3%).  The old use is `VIGNETTING = "green"` (with
+  `PHOTO_SHADING_GREEN_GRID`).
+- Both green planes of the photos are used (`GREEN_PLANES`): 25% less
+  green noise.
+- The per-column dark offsets stored with each photo camera are removed
+  before HDR merging (`column_offsets`, `COLUMN_OFFSETS`).
+- `hdr_merge` keeps the brighter frame up to 3000-3600 levels
+  (`HDR_SATURATION`, `HDR_SOFT`; was 1600-2400): the sensor stays linear to
+  the clip.  Merged photos are in units of the metered exposure (entry field
+  7.4).
+- The automatic colour-cast correction (`auto_neutral_gains`) is applied
+  with a strength that follows how many of the scene's colours lie near the
+  estimated grey, instead of being clamped to +-15% around fixed gains.
+  `prior`/`limit` still clamp when passed.  Scenes with hardly any grey, such
+  as gardens, take the missing part from fixed gains (`NEUTRAL_FALLBACK`);
+  they came out pink without it.
+- The photo panorama applies the same photo corrections as point colouring
+  (`correct_photo`); it used the green vignetting grid only, mirrored.
+- Thermal colours span the 2nd..98th percentile of the scan's own thermal
+  values (`thermal_range`) instead of the fixed range of one scan, which
+  turned most frames of other scenes (and every frame of another scanner)
+  black.  The thermal panorama does the same when no range is given.
+- The thermal export states the emissivity stored with the frames
+  (`scene_emissivity`, entry field 7.13.2) instead of a fixed 0.05.
+
+On the 33 reference scans the photo colours' error against the reference
+exports drops from RMSE 50.8 to 10.6 and mean CIEDE2000 from 18.0 to 6.1:
+to 23.8 and 8.7 with these changes, the rest with the corrected camera
+projection (docs/development/NOTES.md, Jan 1 and 2).
+
+### Fixed
+- Scans that were cut short (entry field 1 = 4) are found as scans, so such
+  a sequence converts; one that recorded no points raises a clear
+  `SequenceError`.  Entries carry `completion_code` and `complete`.
+- Capture times are Unix time, not GPS time: the default scan name shows the
+  real date (it was ten years early) and `scan_timestamp_unix` is right.  The
+  E57 `acquisitionStart`/`End` values are unchanged; `inspect_raw_metadata`
+  also returns them as `acquisitionStartUnix`/`acquisitionEndUnix`.
+- A file cut short inside a number raises `ValueError`, like any other
+  truncated side file.
+- A photo that cannot be decoded is skipped with a warning instead of
+  failing the colouring of the whole sequence.
+
+### Known issue
+- In the one scan we have from a second scanner the two halves of the scan
+  disagree sideways: 0 at the horizon, about 50 mrad at 47 degrees below it.
+  Its points no longer match its stored calibration, in our export and in
+  that of other software alike.  The cause is a mirror that leans by 0.9
+  degrees.  Conversion now warns about such scans, and
+  `--correct-alignment` removes the error; without that option the points are
+  still wrong (by 5 cm in the median, 15 cm for the worst 5%).
+
+### Changed keys
+- `parse_datasequence_proto`: the column table is `cal["column_table"]`
+  (2592 uint8, one per sensor column); `f6_u16` is gone.
+- `parse_dataentry_proto`: `photo["roll_deg"]` and `photo["fade"]` are
+  replaced by `unknown_7_7`, `emissivity_code` and `scene_emissivity`; new
+  `exposures_per_position`, `metered_exposure`, `exposure_ratio`; scan
+  `end_head_angle` (the old name `fov` is kept).
+
 ## [0.2.3] - 2026-12-30
 
 ### Fixed
@@ -135,7 +278,7 @@ command has its own colour path and is unchanged.
 - Multi-scan E57 support: `write_e57_scans`/`write_points_e57_scans`, `read_e57_scans`, per-scan `read_points(scan_index=)`, `iter_read_points`/`sample_points`, per-scan `inspect_e57`, and automatic multi-scan expansion in merge/ICP/global registration. Streaming merge (`merge_point_clouds_streaming`) and streaming PLY/html3d export avoid full-cloud loading.
 - JPEG decode cache (`jpeg_*.npz` under cache dir, `--no-jpeg-cache`, `cache --clean`), target-assisted iterative calibration refinement (`refine_scan_calibration`, `calibrate --refine/--scan-index/--multi`, `fit_calibration_multiscan`), and photometric tuning (`fit_photometric_profile*`, `--tune-photometric`, `--photometric-profile/--photometric-out`, colour grade flags on `colour`/`convert`).
 - Major tooling pass: full `blk360:imu` fit/stations/rawSamples and colour/thermal E57 extensions; atomic outputs; streaming E57 reader/writer (`iter_read_points`, `write_points_e57_stream`); config/env defaults, `--quiet`/`--log-file`, default output names; parameterized raw scan grid; calibration JSON loading/caching; MLP threshold/score export/evaluation/training script; occlusion z-buffer option; 16-bit/developed undistort output; batch convert/panorama/undistort modes with resume/dry-run; cache command; html3d viewer; demo script; provenance/benchmark docs and extra tests.
-- Lens distortion correction: calibrated CamParam distortion model applied by default to colouring/panorama projection (`lens_bend_inverse` / `project_points`), optional `--no-lens-distortion` fallback, and `undistort` CLI/functions (`undistort_image`, `undistort_jpeg12`) for rectified JPEG/PNG photo export.
+- Lens distortion correction: calibrated distortion model applied by default to colouring/panorama projection (`lens_bend_inverse` / `project_points`), optional `--no-lens-distortion` fallback, and `undistort` CLI/functions (`undistort_image`, `undistort_jpeg12`) for rectified JPEG/PNG photo export.
 - Sane CLI defaults: `filter`/`convert` default to `clean` preset (plus new `none` preset), `convert` auto-calibrates and auto-colours when possible, `colour`/`convert` default overlap gains + auto-neutral, `panorama` defaults auto-neutral, `inspect` verifies checksums by default, `undistort` defaults auto-scale, and BooleanOptionalAction flags expose `--no-*` opt-outs.
 - Named `range` filter preset keeping points in the inclusive 0.6–60 m scanner range window.
 - Module split: image I/O and tone helpers moved to `image_io.py`, panorama stitching/depth grids to `panorama.py` (re-exported by `colour.py`), stats/filters to `filters.py` (re-exported by `core.py`), and CLI handlers to `commands.py` (re-exported by `cli.py`); added `proto.py`, `tools.py`, `registration_global.py` layout and dedicated tests for batched JPEG decode, vectorised CRC-32C/checksum mismatch handling and registration prescreen.

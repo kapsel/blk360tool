@@ -89,7 +89,9 @@ from .colour import (
     build_panorama_depth_grid,
     build_panorama_depth_grid_from_e57,
     load_or_build_depth_grid_from_raw,
+    camera_model,
     camera_pose,
+    distort_rays,
     lens_bend,
     lens_bend_inverse,
     camera_rgb_from_raw,
@@ -133,6 +135,8 @@ from .raw import (decode_payloads, encoder_entries, filter_isolated_points,
                   token_length, tokenize_payload, type9_payloads, walk)
 from .auto_calibration import (calibrate_from_raw_metadata,
                                read_scan_environment)
+from .scanner_calibration import calibrate_scan, default_calibration
+from .range_smoothing import range_shifts, smooth_ranges
 from .metadata import build_e57_template, inspect_raw_metadata
 from .pano_extras import (equirect_to_cubemap, equirect_to_stereographic,
                           render_thermal_panorama, write_panorama_html,
@@ -172,7 +176,7 @@ __all__ = [
     "REQUIRED_KEYS", "point_range", "find_range_clusters", "point_stats",
     "default_filter_config", "apply_filters", "apply_duplicate_policy",
     "compare_points", "compare_e57", "write_points_e57", "to_json", "save_json",
-    "Q_EXACT", "Q_FIT", "adjust_rgb", "denoise_rgb", "tone_map_rgb", "rot_z", "camera_pose", "project_points", "sample_image_planes",
+    "Q_EXACT", "Q_FIT", "adjust_rgb", "denoise_rgb", "tone_map_rgb", "rot_z", "camera_model", "camera_pose", "distort_rays", "project_points", "sample_image_planes",
     "vignette_gain", "thermal_palette", "thermal_unseen_mask",
     "decode_jpeg12", "decode_jpeg12_batch", "undistort_image",
     "undistort_jpeg12", "lens_bend", "lens_bend_inverse",
@@ -200,6 +204,8 @@ __all__ = [
     "fit_calibration_multiscan",
     "auto_fit_calibration", "find_target_e57",
     "calibrate_from_raw_metadata", "read_scan_environment",
+    "calibrate_scan", "default_calibration",
+    "range_shifts", "smooth_ranges",
     "build_e57_template", "inspect_raw_metadata",
     "equirect_to_cubemap", "equirect_to_stereographic",
     "render_thermal_panorama", "write_panorama_html",

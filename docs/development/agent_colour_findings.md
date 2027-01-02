@@ -40,7 +40,7 @@ Raw scan ↔ target mapping: `dataentry_1771.proto` f3=1771, f4=24, f6=53052316
 
 Top-level: `f1` sequence, `f2/f3/f4` timing messages, `f6=84,f7=84,f8=10,f9=10`,
 `f13` calibration, `f14` scanner (mirror) calibration, `f15` device info
-(BLK360-3503859, serial 3503859, firmware v2.1.1, Linux 4.4.221-colibri),
+(device name, serial number, firmware v2.1.1, Linux 4.4.221-colibri),
 `f16`, `f18` setup name (`Setup015`).
 
 `f13` repeated `f1` blocks, keyed by `f1` = camId **3, 2, 1, 4**:
@@ -53,7 +53,8 @@ Top-level: `f1` sequence, `f2/f3/f4` timing messages, `f6=84,f7=84,f8=10,f9=10`,
   Thermal: fx=1.96523, fy=2.62030 (157.2 px focal for 160×120).
 * `f4`: 10 float distortion/calibration parameters (per RGB cam; thermal has none).
 * `f5`: 16 flags/floats (9–11 = 1, last 0.65).
-* `f6`: 2592 bytes (1296 uint16, values ~14/15; per-column table, not used).
+* `f6`: 2592 bytes, one per sensor column (values 13-17): column dark offsets,
+  see NOTES.md (Jan 1); used by `colour.column_offsets`.
 * `f7`: 9240 bytes = header `[32,24,1/31,1/23,0,0]` + **24×32×3 float grid**
   = RGB **vignetting gain** table (≈1 at centre, up to ≈3.1 at corners; matches
   observed image radial falloff 1218→360 over centre→corner).

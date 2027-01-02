@@ -99,14 +99,22 @@ class Capture:
 def convert_sequence(raw_dir, seq, *, colour=True, thermal=False, blend=True,
                      auto_neutral=False, preset=DEFAULT_PRESET,
                      range_min=None, range_max=None, hdr=False,
-                     solve_gains=False, apply_distortion=True, log=None):
+                     solve_gains=False, apply_distortion=True, log=None,
+                     check_alignment=True, correct_alignment=False,
+                     range_smoothing=True, signal_ranges=None):
     """Decode, filter and colour the scan of sequence ``seq``.
 
     The scan is decoded once; ``colour`` paints it from the RGB photos and
     ``thermal`` from the thermal frames (both may be set).  A requested
     colouring is skipped, with a log line, when the sequence has no such
     images.  ``range_min``/``range_max`` (metres) override the preset's range
-    limits.
+    limits.  A scan whose two halves do not match is reported in the log
+    (``check_alignment``); ``correct_alignment`` tries to put it right.
+    ``range_smoothing`` averages each range with similar neighbours, as the
+    newer kind of reference export does, and ``signal_ranges`` makes the range
+    offset follow the signal strength.  Both are on here, unlike in the
+    lower-level :func:`blk360tool.pipeline.convert_raw_capture`, which see;
+    ``range_smoothing=False`` gives the ranges as measured.
     """
     raw_dir = os.fspath(raw_dir)
     items = acl.inventory_raw(raw_dir) if os.path.isdir(raw_dir) else None
@@ -119,10 +127,27 @@ def convert_sequence(raw_dir, seq, *, colour=True, thermal=False, blend=True,
         overrides["range_min"] = float(range_min)
     if range_max is not None:
         overrides["range_max"] = float(range_max)
-    _log(log, f"decoding scan {entry}")
-    pts, report = PL.convert_raw_capture(
-        bin_path, seq=int(seq), scan=entry, raw_dir=raw_dir,
-        preset=preset, filters=overrides or None)
+    meta = next((d for d in _items(raw_dir, seq, items)
+                 if d.get("kind") == "scan" and d.get("entry_id") == entry), {})
+    complete = meta.get("complete", True)
+    if not complete:
+        _log(log, f"scan {entry} was cut short; converting what was recorded")
+    _log(log, f"decoding scan {entry}"
+              + (" and smoothing its ranges" if range_smoothing else ""))
+    try:
+        pts, report = PL.convert_raw_capture(
+            bin_path, seq=int(seq), scan=entry, raw_dir=raw_dir,
+            preset=preset, filters=overrides or None,
+            check_alignment=check_alignment,
+            correct_alignment=correct_alignment,
+            range_smoothing=range_smoothing, signal_ranges=signal_ranges)
+    except ValueError as exc:
+        if "no type-9 payloads" in str(exc):
+            why = "was cut short before it recorded any" if not complete else "holds no"
+            raise SequenceError(f"sequence {seq}: scan {entry} {why} points") from exc
+        raise
+    for warning in report.get("warnings") or ():
+        _log(log, f"warning: {warning}")
     if report.get("filter"):
         f = report["filter"]
         _log(log, f"{f.get('output_count', len(pts['X']))} points kept of "

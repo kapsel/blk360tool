@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import os
 import tempfile
+import warnings
 
 import numpy as np
 
@@ -50,8 +51,8 @@ def _pano_zmin(cal, width, height):
     hw, hh = width / 2.0, height / 2.0
     us = np.array([0.0, width - 1.0])
     vs = np.array([0.0, height - 1.0])
-    xn = ((us - hw) - P[2, 0] * hw) / (P[0, 0] * hw)
-    yn = ((vs - hh) - P[2, 1] * hh) / (P[1, 1] * hh)
+    xn = np.abs((us - hw) - P[2, 0] * hw) / abs(P[0, 0] * hw)
+    yn = np.abs((vs - hh) - P[2, 1] * hh) / abs(P[1, 1] * hh)
     rmax = math.sqrt(float(np.max(xn) ** 2 + np.max(yn) ** 2))
     # Use a small safety margin; directions are unit length.
     return (1.0 / math.sqrt(1.0 + rmax * rmax)) * 0.94
@@ -139,7 +140,10 @@ def load_or_build_depth_grid_from_raw(raw_dir, seq, scan, width=2048,
             os.path.join(tempfile.gettempdir(), "blk360tool-cache"))
     os.makedirs(cache_dir, exist_ok=True)
     st = os.stat(bin_path)
-    cal_tag = repr(sorted(calibration.items())) if calibration else ""
+    from .scanner_calibration import (CALIBRATION_VERSION, default_calibration,
+                                      find_sequence_proto)
+    cal_tag = CALIBRATION_VERSION + (
+        repr(sorted(calibration.items())) if calibration else "")
     tag = (f"{os.path.abspath(bin_path)}|{st.st_size}|{st.st_mtime_ns}|"
            f"{int(width)}|{cal_tag}")
     import hashlib
@@ -155,11 +159,16 @@ def load_or_build_depth_grid_from_raw(raw_dir, seq, scan, width=2048,
     from . import raw as rawmod
     pays = rawmod.type9_payloads(bin_path)
     enc = rawmod.encoder_entries(bin_path)
-    cal = calibration or {}
-    grid = rawmod.scan_grid(bin_path)
+    grid = rawmod.scan_grid(os.path.splitext(bin_path)[0] + ".proto")
+    cal, notes = default_calibration(
+        bin_path, pays, enc, grid, calibration=calibration,
+        sequence_proto=find_sequence_proto(bin_path, raw_dir, seq))
+    for note in notes:
+        warnings.warn(f"{os.path.basename(bin_path)}: {note}", stacklevel=2)
     spts = rawmod.decode_payloads(
         pays, enc, range_a=cal.get("range_a"), range_b=cal.get("range_b"),
-        beta_c0=cal.get("beta_c0"), r_grid=grid["rows"],
+        beta_c0=cal.get("beta_c0"), mirror_model=cal.get("mirror_model"),
+        r_grid=grid["rows"],
         c_grid=grid["cols"], step=grid["step"])
     xyz = np.stack([spts["X"], spts["Y"], spts["Z"]],
                    axis=1).astype(np.float64)
@@ -200,7 +209,8 @@ def _pano_project_dirs(dirs, meta, cal, width, height, Q, head_sign,
                        zmin=None, depths=None, apply_distortion=True):
     """Project world directions (or depth-mapped scene points) into a camera.
 
-    Returns (ray_idx, u, v) for directions inside the image rectangle.
+    Returns (ray_idx, u, v) for directions inside the image rectangle; ``u``,
+    ``v`` are array indices (pixel centres at whole numbers).
     When ``depths`` is given, each ray is placed at the scene point
     ``dirs * depth`` so camera translation (parallax) is handled correctly.
     """
@@ -231,13 +241,15 @@ def _pano_project_dirs(dirs, meta, cal, width, height, Q, head_sign,
     hw, hh = width / 2.0, height / 2.0
     xn = x / zc
     yn = y / zc
+    near = True
     if apply_distortion and cal.get("f4_distortion") is not None:
-        xn, yn = _col.lens_bend(xn, yn, cal["f4_distortion"])
+        xn, yn, near = _col.distort_rays(xn, yn, Pmat, width, height,
+                                         cal["f4_distortion"])
     u = hw + (float(Pmat[0, 0]) * hw) * xn + float(Pmat[2, 0]) * hw
     v = hh + (float(Pmat[1, 1]) * hh) * yn + float(Pmat[2, 1]) * hh
-    inside = ((u >= 0.0) & (u < width - 1e-3)
+    inside = (near & (u >= 0.0) & (u < width - 1e-3)
               & (v >= 0.0) & (v < height - 1e-3))
-    return cand[inside], u[inside], v[inside]
+    return cand[inside], u[inside] - 0.5, v[inside] - 0.5
 
 def _prepare_panorama_photos(photo_entries, seq, raw_dir, *, hdr=False,
                              mirror_u=True, max_photos=None, Q=None,
@@ -257,15 +269,7 @@ def _prepare_panorama_photos(photo_entries, seq, raw_dir, *, hdr=False,
             break
     rgbs = []
     for meta, img in zip(metas, images):
-        rgb = img[:3].astype(np.float32).transpose(1, 2, 0)
-        cal = cams[meta["cam_id"]]
-        h, w = rgb.shape[:2]
-        if cal.get("vignette_grid") is not None:
-            rgb = rgb * _col.vignette_gain(cal, w, h)
-        wb = (meta.get("white_balance_r", 1.0),
-              meta.get("white_balance_g", 1.0),
-              meta.get("white_balance_b", 1.0))
-        rgb = rgb * np.asarray(wb, dtype=np.float32)[None, None, :]
+        rgb = _col.correct_photo(img, cams[meta["cam_id"]], meta)
         rgbs.append(np.ascontiguousarray(rgb, dtype=np.float32))
     return metas, rgbs, cams, cm
 

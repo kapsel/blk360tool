@@ -52,7 +52,10 @@ def test_local_filter_and_write_roundtrip(tmp_path):
 
 
 def test_local_raw_type9_decode_matches_target():
-    pts = b.decode_from_raw(os.path.join(RAW, "dataentry_1771.bin"))
+    # The calibration comes from the capture alone; this reference uses one
+    # mirror offset per scan.
+    pts = b.decode_from_raw(os.path.join(RAW, "dataentry_1771.bin"),
+                            geometry="single_offset")
     tgt = b.read_points(NORMAL)
     pc = pts["row"] * 5400 + pts["col"]
     tc = tgt["row"] * 5400 + tgt["col"]
@@ -86,17 +89,115 @@ def test_local_colour_alignment_seams_and_thermal_coverage():
     coloured = weights.sum(1) > 0
     assert coloured.mean() > 0.9
     dom = np.argmax(weights, axis=1)
-    seam = acl.seam_metric_grid(rgb, dom, pts["row"][:n], pts["col"][:n])
+    # No camera sees the spot straight overhead; its black edge is no seam.
+    seam = acl.seam_metric_grid(rgb[coloured], dom[coloured],
+                                pts["row"][:n][coloured], pts["col"][:n][coloured])
     assert seam["n_boundary"] > 0 and seam["n_same"] > 0
     assert seam["ratio"] < 1.0
     err = np.abs(rgb.astype(int) - target_rgb.astype(int))[coloured]
-    assert err.mean() < 45.0
+    assert err.mean() < 30.0
 
     th_pts = acl.read_e57_points(THERMAL)
     tgt_col = ~((th_pts["R"][:n] == 96) & (th_pts["G"][:n] == 96)
                 & (th_pts["B"][:n] == 96))
     th_rgb, seen = acl.thermal_colours(xyz, seq, thermal, RAW)
     assert abs(seen.mean() - tgt_col.mean()) < 0.05
+
+
+def _photo_offset(xyz, target_rgb, seq, entry, step=4, reach=32):
+    """Where the reference colours fit one photo best, as an offset from the
+    projected position: (columns, rows, correlation there, correlation at 0),
+    or None if the points cover too little of the photo to tell."""
+    meta = entry["photo"]
+    # the way the converter works by default: photo and camera both mirrored
+    cal = acl.mirror_calibrations(seq["cameras"])[meta["cam_id"]]
+    R, t = acl.camera_pose(cal, meta["azimuth"])
+    pr = acl.project_points(xyz, R, t, cal["P"], 1296, 972,
+                            distortion=cal["f4_distortion"])
+    inner = (pr["inside"] & (np.abs(pr["u"] - 648) < 600) & (np.abs(pr["v"] - 486) < 440))
+    ii = np.flatnonzero(inner)
+    u, v = pr["u"][ii], pr["v"][ii]
+    img = acl.decode_jpeg12(os.path.join(RAW, f"dataentry_{entry['entry_id']}.bin"))
+    photo = np.log(img[1, :, ::-1].astype(np.float32) + 20)
+    ref = np.log(target_rgb[ii].astype(float) @ [0.3, 0.6, 0.1] + 6)
+    # only the detail: differences to the mean of a 48-pixel tile
+    tile = (v // 48).astype(int) * 27 + (u // 48).astype(int)
+    n = np.bincount(tile, minlength=27 * 21)
+    if (n > 10).sum() < 300:                            # of 567 tiles
+        return None
+    n = np.maximum(n, 1)
+
+    def detail(x):
+        return x - (np.bincount(tile, x, 27 * 21) / n)[tile]
+
+    a = detail(ref)
+    best, at_zero = (0, 0, -1.0), None
+    for dv in range(-reach, reach + 1, step):
+        for du in range(-reach, reach + 1, step):
+            b_ = detail(photo[(v + dv).astype(int), (u + du).astype(int)].astype(float))
+            c = float((a * b_).sum() / np.sqrt((a * a).sum() * (b_ * b_).sum()))
+            if (du, dv) == (0, 0):
+                at_zero = c
+            if c > best[2]:
+                best = (du, dv, c)
+    return best + (at_zero,)
+
+
+def test_local_photos_land_on_the_right_points():
+    """Up to 0.2.3 the photos were 20 to 50 pixels (about 20 mrad) off."""
+    seq = acl.parse_datasequence_proto(os.path.join(RAW, "datasequence_24.proto"))
+    items = [d for d in acl.inventory_raw(RAW) if d.get("sequence") == 24]
+    batches = acl.photo_batches([d for d in items if d["kind"] == "photo"])
+    pts = acl.read_e57_points(NORMAL)
+    sub = np.random.default_rng(0).choice(len(pts["X"]), 600000, replace=False)
+    xyz = np.stack([pts[k][sub] for k in "XYZ"], axis=1).astype(np.float64)
+    rgb = np.stack([pts[k][sub] for k in "RGB"], axis=1)
+    lit = rgb.max(axis=1) > 0
+    # Every photo the points cover well enough. One of them (camera 3) peaks
+    # elsewhere: something in the scene changed before the next photo, which
+    # the reference took its colour from. So ask for most photos, not all.
+    found = {1: [], 2: [], 3: []}
+    for m, e in batches:
+        o = _photo_offset(xyz[lit], rgb[lit], seq, e[0])
+        if o is not None:
+            found[m["cam_id"]].append(o)
+    assert all(len(v) >= 4 for v in found.values()), found
+    for cam, v in found.items():
+        assert np.median([o[:2] for o in v], axis=0).tolist() == [0, 0], (cam, v)
+        assert np.median([o[3] for o in v]) > 0.6, (cam, v)
+    every = [o for v in found.values() for o in v]
+    assert np.mean([o[:2] == (0, 0) for o in every]) >= 0.8, every
+
+
+def test_local_thermal_pixels_match_the_reference():
+    """Stored numbers only: points seen by one frame get the reference's colour."""
+    import re
+    seq = acl.parse_datasequence_proto(os.path.join(RAW, "datasequence_24.proto"))
+    frames = [d for d in acl.inventory_raw(RAW)
+              if d.get("sequence") == 24 and d["kind"] == "thermal"]
+    pts = acl.read_e57_points(THERMAL)
+    sub = np.random.default_rng(0).choice(len(pts["X"]), 100000, replace=False)
+    xyz = np.stack([pts[k][sub] for k in "XYZ"], axis=1).astype(np.float64)
+    want = np.stack([pts[k][sub] for k in "RGB"], axis=1).astype(int)
+    xml = acl.read_e57_xml(THERMAL)
+    xml = xml.decode() if isinstance(xml, bytes) else xml
+    lo, hi = (float(re.search(rf"<(?:\w+:)?{k}[^>]*>([^<]+)<", xml).group(1))
+              for k in ("rawLow", "rawHigh"))
+    cal = seq["cameras"][4]
+    count, match = np.zeros(len(xyz), int), np.zeros(len(xyz), bool)
+    for d in frames:
+        R, t = acl.camera_pose(cal, d["photo"]["azimuth"])
+        pr = acl.project_points(xyz, R, t, cal["P"], 160, 120)
+        fr = acl.decode_thermal(os.path.join(RAW, d["file"].replace(".proto", ".bin")))
+        # the reference cuts the pixel index u - 0.5 to a whole number
+        ui = np.clip(np.floor(pr["u"] - 0.5).astype(int), 0, 159)
+        vi = np.clip(np.floor(pr["v"] + 0.5).astype(int), 0, 119)
+        got = acl.thermal_palette(fr[vi, ui], lo, hi).astype(int)
+        count += pr["inside"]
+        match |= pr["inside"] & (np.abs(got - want).max(axis=1) <= 1)
+    one = (count == 1) & ~(want == 96).all(axis=1)
+    assert one.sum() > 10000
+    assert match[one].mean() > 0.99
 
 
 def test_local_raw_photo_panorama(tmp_path):
@@ -120,7 +221,7 @@ def test_local_raw_photo_panorama(tmp_path):
 
 def test_local_raw_metadata_and_calibration_fit():
     meta = b.inspect_raw_metadata(RAW, seq=24, scan=1771)
-    assert meta["serial"] == "3503859"
+    assert len(meta["serial"]) == 7 and meta["serial"].isdigit()
     assert meta["firmware"] == "2.1.1"
     assert abs(meta["acquisitionStart"] - 1477832813.560605) < 1e-3
     assert abs(meta["poseRotation"]["w"] - 0.9999703214) < 1e-5

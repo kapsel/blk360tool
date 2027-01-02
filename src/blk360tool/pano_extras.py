@@ -15,8 +15,7 @@ Conventions shared with :mod:`blk360tool.colour`:
   viewer's right, image +y points down, and the centre ray is
   ``(center_lon, center_lat)`` in radians.
 * Thermal panoramas reuse camera 4's calibration and pose exactly as
-  ``colour.thermal_colours`` does, including the default ``Q_THERMAL``
-  rotation and camera azimuth/pose handling.
+  ``colour.thermal_colours`` does.
 """
 from __future__ import annotations
 
@@ -51,10 +50,10 @@ __all__ = [
     "render_thermal_panorama",
 ]
 
-# Defaults match colour.thermal_palette(raw, raw_low=36067.0, raw_high=47296.0).
-# The per-frame dataentry photo fields thermal_a/thermal_b are not palette
-# bounds: colour.thermal_colours ignores them (they drift with sensor warm-up),
-# and the target palette uses the fixed global Lepton T-linear range.
+# The range of one reference scan (seq 24), kept for callers; by default the
+# thermal panorama, like colour.thermal_colours, spans the robust range of its
+# own values (colour.thermal_range).  The per-frame dataentry fields
+# thermal_a/thermal_b are camera temperatures, not palette bounds.
 THERMAL_RAW_LOW = 36067.0
 THERMAL_RAW_HIGH = 47296.0
 
@@ -762,7 +761,7 @@ def render_thermal_panorama(seq, thermal_entries, raw_dir, *, width=1024,
         3x3 axis-convention rotation; defaults to ``colour.Q_THERMAL`` (same
         as ``colour.thermal_colours``).
     mirror_u : bool
-        Mirror thermal image x coordinates (``u -> 159 - u``) like
+        Mirror thermal image x coordinates (``u -> 160 - u``) like
         ``colour.thermal_colours``.
     rule : str
         Frame selection / overlap rule:
@@ -776,8 +775,8 @@ def render_thermal_panorama(seq, thermal_entries, raw_dir, *, width=1024,
           applying the palette.
     raw_low, raw_high : float, optional
         Lepton raw range passed to ``colour.thermal_palette``.  Defaults to
-        ``thermal_palette``'s defaults (36067.0 and 47296.0), consistent with
-        ``colour.thermal_colours``.
+        ``colour.thermal_range`` of the panorama's values (2nd..98th
+        percentile), consistent with ``colour.thermal_colours``.
     background : tuple of 3 ints or None
         RGB fill for uncovered pixels (``None`` leaves zeros).
 
@@ -802,14 +801,14 @@ def render_thermal_panorama(seq, thermal_entries, raw_dir, *, width=1024,
     if Q is None:
         Q = Q_THERMAL
 
-    if raw_low is None:
-        raw_low = THERMAL_RAW_LOW
-    if raw_high is None:
-        raw_high = THERMAL_RAW_HIGH
-    raw_low = float(raw_low)
-    raw_high = float(raw_high)
-    if not raw_high > raw_low:
-        raise ValueError("raw_high must be greater than raw_low")
+    # Without a given range the palette spans the robust range of the
+    # panorama's own values (colour.thermal_range), chosen below.
+    auto_low, auto_high = raw_low is None, raw_high is None
+    if raw_low is not None and raw_high is not None:
+        raw_low = float(raw_low)
+        raw_high = float(raw_high)
+        if not raw_high > raw_low:
+            raise ValueError("raw_high must be greater than raw_low")
 
     r = str(rule).lower()
     if r in ("minr2", "nearest"):
@@ -887,7 +886,7 @@ def render_thermal_panorama(seq, thermal_entries, raw_dir, *, width=1024,
             u = pr["u"][ii].astype(np.float64)
             v = pr["v"][ii].astype(np.float64)
             if mirror_u:
-                u = 159.0 - u
+                u = 160.0 - u
             r2 = ((u - 80.0) / 80.0) ** 2 + ((v - 60.0) / 60.0) ** 2
             ui = np.clip(np.floor(u).astype(np.int32), 0, 159)
             vi = np.clip(np.floor(v).astype(np.int32), 0, 119)
@@ -970,6 +969,13 @@ def render_thermal_panorama(seq, thermal_entries, raw_dir, *, width=1024,
         mask = seen
         raw_values = raw_out
 
+    if auto_low or auto_high:
+        from .colour import thermal_range
+        lo, hi = thermal_range(raw_values[mask])
+        raw_low = lo if auto_low else float(raw_low)
+        raw_high = hi if auto_high else float(raw_high)
+        if not raw_high > raw_low:
+            raise ValueError("raw_high must be greater than raw_low")
     rgb = np.zeros((npix, 3), dtype=np.uint8)
     if mask.any():
         rgb[mask] = thermal_palette(

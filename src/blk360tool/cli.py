@@ -287,7 +287,9 @@ def build_parser():
     c.add_argument("--feather", type=float, default=0.10)
     c.add_argument("--scale", type=float, default=0.16)
     c.add_argument("--angle-power", type=float, default=1.0)
-    c.add_argument("--no-mirror", action="store_true", help="disable horizontal image mirror")
+    c.add_argument("--no-mirror", action="store_true",
+                   help="project into the photos as stored instead of a mirrored "
+                        "copy (same colours)")
     c.add_argument("--no-lens-distortion", action="store_true",
                    help="use legacy pinhole projection without lens distortion")
     c.add_argument("--calibration", default=None,
@@ -301,7 +303,8 @@ def build_parser():
     c.add_argument("--auto-neutral", action=argparse.BooleanOptionalAction,
                    default=True,
                    help="estimate scene neutral gains automatically (default: on)")
-    c.add_argument("--q-fit", action="store_true", help="use legacy fitted Q instead of Q_EXACT")
+    c.add_argument("--q-fit", action="store_true", help="use the old fitted head-to-scan rotation (photos "
+                        "about 4 degrees off; for comparison only)")
     c.add_argument("--xml-template", default=None)
     c.add_argument("--compare-target", default=None)
     c.add_argument("--align-points", type=int, default=120000)
@@ -374,6 +377,28 @@ def build_parser():
                     help="auto fit/estimate calibration (default: on)")
     sp.add_argument("--calibration", default=None,
                     help="JSON calibration file to use instead of auto fit")
+    sp.add_argument("--geometry", default=None,
+                    choices=("mirror_model", "single_offset"),
+                    help="mirror_model: follow the mirror through the scan "
+                         "(default without a target or calibration file); "
+                         "single_offset: one mirror offset per scan, as in "
+                         "the older reference exports")
+    sp.add_argument("--check-alignment", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="warn when the two halves of the scan do not match "
+                         "where they overlap (default: on)")
+    sp.add_argument("--correct-alignment", action="store_true",
+                    help="estimate the mirror tilt behind such a mismatch from "
+                         "the scan and remove it from the points; refused when "
+                         "it is poorly determined or the photos contradict it")
+    sp.add_argument("--range-smoothing", action=argparse.BooleanOptionalAction,
+                    default=False,
+                    help="average each range with similar neighbours "
+                         "(default: off)")
+    sp.add_argument("--signal-ranges", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="let the range offset follow the signal strength "
+                         "(default: only with --range-smoothing)")
     sp.add_argument("--occlusion", action="store_true",
                     help="apply per-photo z-buffer occlusion test")
     sp.add_argument("--occlusion-tol", type=float, default=0.08)
@@ -413,7 +438,7 @@ def build_parser():
     sp.add_argument("--target-dir", default=target_default)
     sp.add_argument("--target", default=None)
     sp.add_argument("--metadata-only", action="store_true",
-                    help="use raw metadata model even if a target exists")
+                    help="compute it from the capture even if a target exists")
     sp.add_argument("--scan-index", type=int, default=None,
                     help="data3D scan index in a multi-scan target E57")
     sp.add_argument("--refine", action=argparse.BooleanOptionalAction,

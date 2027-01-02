@@ -18,19 +18,23 @@ dataentry_*.proto
 datasequence_*.proto
   f1 sequence, f13 calibration message:
     repeated f1 { f1 camId (3,2,1,4), f2 { f2 4x4 pose, f3 4x4 projection,
-      f4 10 distortion floats, f5 16 flags, f6 2592 bytes, f7 32x24x3
+      f4 10 distortion floats, f5 16 floats (unused), f6 2592 bytes
+      (column dark offsets, one per sensor column), f7 32x24x3
       vignetting RGB gain grid (24 rows x 32 cols; header 32,24,1/31,1/23,0,0),
       f9 4x4 colour matrix (3x3 upper-left, row-vector convention) } }
     f15 device info, f18 setup name.
 
-Pose convention (target X,Y,Z frame):
-  p_cam = R_c @ Q @ Rz(-azimuth) @ p_world + t_c
-  R_c, t_c from datasequence camera f2 (top-left 3x3, bottom row translation).
-  Q is the fixed calibration-frame -> scan-frame rotation (axis convention);
-  a fitted value for seq24 is Q_FIT (from visiblePoints counts).
-  Projection: u = W/2 + (P[0,0]*W/2)*(x/z) + P[2,0]*W/2
-              v = H/2 + (P[1,1]*H/2)*(y/z) + P[2,1]*H/2
-  (for RGB H/W=972/1296; for thermal 120/160).
+Pose convention (target X,Y,Z frame), nothing fitted (NOTES.md, Jan 2):
+  p_head = Q @ Rz(-azimuth) @ p_scan, Q = Q_EXACT: head axes (Y', Z', X').
+  The stored 4x4 pose is the camera in the head: rows 0-2 are the camera's x,
+  y and z axes, the bottom row is its position in metres.  It looks along -z:
+  p = R_stored @ (p_head - t_stored), depth = -p.z
+  (x, y) = lens_bend(p.x/depth, p.y/depth): ray -> distorted position
+  column = W/2 * (1 + P[0,0]*x + P[2,0]), row = H/2 * (1 + P[1,1]*y + P[2,1])
+  in the stored photo; thermal frames are stored upside down relative to this
+  (row = H - the above).  Pixel i covers i..i+1.
+  parse_datasequence_proto turns this into the usual p_cam = R @ p_head + t
+  with +z forward for the stored pixels (see camera_model).
 
 JPEG photos are 1296x972, 12-bit, 4 components; ffmpeg rawvideo gives
 yuv444p16le-equivalent raw planes with 12-bit values in the top bits (>>4).
@@ -110,30 +114,40 @@ def _mat4(blob):
 
 
 def parse_dataentry_proto(path):
-    """Parse a raw/dataentry_*.proto (or counterpart) into a metadata dict."""
+    """Parse a raw/dataentry_*.proto (or counterpart) into a metadata dict.
+
+    Field 1 is the completion code (2 complete, 4 cut short) and field 2 the
+    entry type (1 scan, 2 image, 3 IMU), see docs/development/PROTO_COVERAGE.md.
+    ``kind`` is "scan", "photo", "thermal" or "imu"; ``complete`` is False for
+    an entry that was cut short (an interrupted scan is still a scan).
+    """
     with open(path, "rb") as f:
         pb = _parse_pb(f.read())
     kind_id = _scalar(pb, 1)
     out = {
         "file": os.path.basename(path),
         "kind_id": kind_id,
+        "completion_code": kind_id,
+        "complete": kind_id != 4,
         "subtype": _scalar(pb, 2),
         "entry_id": _scalar(pb, 3),
         "sequence": _scalar(pb, 4),
         "timestamp": _scalar(pb, 5),
         "size": _scalar(pb, 6),
     }
-    if kind_id == 1 or (kind_id == 2 and out["subtype"] == 1):
+    if out["subtype"] == 1 or kind_id == 1:
         out["kind"] = "scan"
         f8 = _first(pb, 8)
         if f8:
             p = _parse_pb(f8)
             f3 = _first(p, 3)
             q = _parse_pb(f3) if f3 else p
+            end = struct.unpack("<f", _first(q, 4))[0] if _first(q, 4) else None
             out["scan"] = {
                 "rows": _scalar(q, 1),
                 "cols": _scalar(q, 2),
-                "fov": struct.unpack("<f", _first(q, 4))[0] if _first(q, 4) else None,
+                "end_head_angle": end,
+                "fov": end,          # old, misleading name of end_head_angle
                 "twopi": struct.unpack("<f", _first(q, 6))[0] if _first(q, 6) else None,
                 "flag": _scalar(q, 7),
                 "f1": _scalar(p, 1),
@@ -141,8 +155,7 @@ def parse_dataentry_proto(path):
             }
         return out
 
-    # type 2 photo/thermal (also type 3 = IMU in seq24)
-    out["kind"] = "imu" if kind_id == 3 else "photo"
+    out["kind"] = "imu" if (out["subtype"] == 3 or kind_id == 3) else "photo"
     f7 = _first(pb, 7)
     if not f7:
         return out
@@ -151,14 +164,15 @@ def parse_dataentry_proto(path):
     cam = _parse_pb(cam_blob) if cam_blob else []
     fl = {f: struct.unpack("<f", v)[0] for f, w, v in cam if w == 5}
     cd = {f: v for f, w, v in cam if w == 0}
-    fade = _first(p, 13)
-    fade_d = {}
-    if fade:
-        for f, w, v in _parse_pb(fade):
+    ratio = _first(p, 11)
+    emis = {}
+    blob = _first(p, 13)
+    if blob:
+        for f, w, v in _parse_pb(blob):
             if w == 0:
-                fade_d[f] = v
+                emis[f] = v
             elif w == 5:
-                fade_d[f] = struct.unpack("<f", v)[0]
+                emis[f] = struct.unpack("<f", v)[0]
     out["photo"] = {
         "cam_id": cd.get(1),
         "width": cd.get(2),
@@ -169,29 +183,61 @@ def parse_dataentry_proto(path):
         "white_balance_r": fl.get(8, 1.0),
         "white_balance_g": fl.get(9, 1.0),
         "white_balance_b": fl.get(10, 1.0),
-        "exposure": cd.get(11),
-        "roll_deg": _scalar(p, 7),
-        "fade": fade_d,
+        "exposure": cd.get(11),                        # microseconds
+        # the position's bracket: number of exposures, the metered (middle)
+        # exposure and the ratio between neighbouring exposures
+        "exposures_per_position": _scalar(p, 3),
+        "metered_exposure": _scalar(p, 4),
+        "exposure_ratio": (struct.unpack("<f", ratio)[0]
+                           if isinstance(ratio, (bytes, bytearray)) and len(ratio) == 4
+                           else None),
+        # thermal-camera setting stored with every image
+        "emissivity_code": emis.get(1),
+        "scene_emissivity": (round(float(emis[2]), 6) if isinstance(emis.get(2), float) else None),
+        "unknown_7_7": _scalar(p, 7),                  # constant 92
     }
     if cd.get(1) == 4:
         out["kind"] = "thermal"
     return out
 
 
-# The stored focal lengths of the three photo cameras are about 5% too short
-# (field of view too wide): overlapping photos of one scan disagree by 1-2.5
-# degrees, the same at every assumed distance. Fitted on our own scans by
-# phase correlation of photo overlaps; see docs/development/NOTES.md (Dec 30).
-PHOTO_FOCAL_SCALE = 1.05
+# Factor on the stored focal lengths of the photo cameras.  The stored values
+# are right.  Up to 0.2.3 this was 1.05, fitted to photo overlaps, which hid a
+# misread camera pose and lens model (docs/development/NOTES.md, Jan 2).
+PHOTO_FOCAL_SCALE = 1.0
 PHOTO_CAMERAS = (1, 2, 3)
+THERMAL_CAMERA = 4
+
+
+def camera_model(pose, projection, *, flip_rows=False):
+    """Stored pose and projection -> ``(R, t, P)`` of :func:`project_points`.
+
+    ``pose`` is the stored 4x4 matrix: the camera's x, y and z axes (rows 0-2)
+    and its position (row 3) in the head frame; the camera looks along its -z.
+    The result maps a head-frame point to ``R @ p + t`` with +z forward and x,
+    y along the columns and rows of the image as stored.  Photos are stored
+    as mirror images, so their ``R`` has determinant -1.  ``flip_rows`` is for
+    images stored the other way up (the thermal frames); it also turns the
+    vertical principal point of the returned copy of ``projection``.
+    """
+    pose = np.asarray(pose, dtype=np.float64)
+    P = np.array(projection, dtype=np.float64)
+    sign = np.array([1.0, -1.0 if flip_rows else 1.0, -1.0])
+    R = sign[:, None] * pose[:3, :3]
+    t = -R @ pose[3, :3]
+    if flip_rows:
+        P[2, 1] = -P[2, 1]
+    return R, t, P
 
 
 def parse_datasequence_proto(path, focal_scale=None):
     """Parse raw/datasequence_*.proto: sequence metadata + camera calibration.
 
-    ``cal["P"]`` of the photo cameras has the focal terms multiplied by
-    ``focal_scale`` (default ``PHOTO_FOCAL_SCALE``; 1.0 gives the stored
-    values). The stored matrix is always kept in ``cal["P_stored"]``.
+    ``cal["R"]``, ``cal["t"]`` and ``cal["P"]`` describe the camera for the
+    image as it is stored, see :func:`camera_model`; the stored matrices are
+    kept in ``cal["pose_stored"]`` and ``cal["P_stored"]``.  The focal terms
+    of the photo cameras are multiplied by ``focal_scale`` (default
+    ``PHOTO_FOCAL_SCALE``, 1.0: the stored values).
     """
     if focal_scale is None:
         focal_scale = PHOTO_FOCAL_SCALE
@@ -228,18 +274,20 @@ def parse_datasequence_proto(path, focal_scale=None):
             continue
         M = _mat4(d[2])
         P_stored = _mat4(d[3])
-        P = P_stored.copy()
+        R, t, P = camera_model(M, P_stored, flip_rows=cam_id == THERMAL_CAMERA)
         if cam_id in PHOTO_CAMERAS:
             P[0, 0] *= focal_scale
             P[1, 1] *= focal_scale
         cal = {
-            "R": M[:3, :3].copy(),
-            "t": M[3, :3].copy(),
+            "R": R,
+            "t": t,
             "P": P,
+            "pose_stored": M.copy(),
             "P_stored": P_stored.copy(),
             "f4_distortion": _f32s(d[4]).copy() if 4 in d else None,
             "f5_flags": _f32s(d[5]).copy() if 5 in d else None,
-            "f6_u16": np.frombuffer(d[6], dtype="<u2").copy() if 6 in d else None,
+            # one byte per sensor column (2592): column dark offsets
+            "column_table": np.frombuffer(d[6], dtype=np.uint8).copy() if 6 in d else None,
         }
         if 7 in d:
             raw = _f32s(d[7])
@@ -604,10 +652,10 @@ def undistort_image(img, cal, *, out_width=None, out_height=None, fill=0,
     """Undistort a decoded photo/image using calibrated lens distortion.
 
     ``img`` may be a ``(C, H, W)`` plane stack (as returned by
-    :func:`decode_jpeg12`) or an ``(H, W, C)`` image.  The output has the same
-    layout and dtype, defaulting to the input dimensions.  The mapping uses
-    the forward lens model: each output (rectified pinhole) pixel is mapped
-    to its source pixel via :func:`lens_bend` and bilinearly sampled.  With
+    :func:`decode_jpeg12`, in the stored orientation) or an ``(H, W, C)``
+    image.  The output has the same layout and dtype, defaulting to the input
+    dimensions.  Each output (rectified pinhole) pixel is mapped to its source
+    pixel via :func:`lens_bend` and bilinearly sampled.  With
     ``auto_scale`` the rectified focal scale is fitted from the source image
     corners so the full source FOV is retained without border cropping.
 
@@ -638,11 +686,11 @@ def undistort_image(img, cal, *, out_width=None, out_height=None, fill=0,
         # Find the undistorted normalised coordinates for the four source
         # image corners, then choose the focal scale so the rectified output
         # corners match the source field of view.
-        corn_u = np.array([0.0, w - 1.0, 0.0, w - 1.0], dtype=np.float64)
-        corn_v = np.array([0.0, 0.0, h - 1.0, h - 1.0], dtype=np.float64)
+        corn_u = np.array([0.0, w, 0.0, w], dtype=np.float64)
+        corn_v = np.array([0.0, 0.0, h, h], dtype=np.float64)
         xd = (corn_u - w / 2.0 - cx * w / 2.0) / (fx * w / 2.0)
         yd = (corn_v - h / 2.0 - cy * h / 2.0) / (fy * h / 2.0)
-        xu, yu = lens_bend(xd, yd, dist)
+        xu, yu = lens_bend_inverse(xd, yd, dist)
         rx = np.abs(xd) / np.maximum(np.abs(xu), 1e-9)
         ry = np.abs(yd) / np.maximum(np.abs(yu), 1e-9)
         sx = float(np.max(rx))
@@ -652,19 +700,19 @@ def undistort_image(img, cal, *, out_width=None, out_height=None, fill=0,
         if not np.isfinite(sy) or sy <= 0:
             sy = 1.0
     hw_o, hh_o = ow / 2.0, oh / 2.0
-    uu = np.arange(ow, dtype=np.float64)[None, :]
-    vv = np.arange(oh, dtype=np.float64)[:, None]
+    uu = np.arange(ow, dtype=np.float64)[None, :] + 0.5      # pixel centres
+    vv = np.arange(oh, dtype=np.float64)[:, None] + 0.5
     xn = (uu - hw_o - cx * hw_o) / (sx * fx * hw_o)
     yn = (vv - hh_o - cy * hh_o) / (sy * fy * hh_o)
     xn = np.broadcast_to(xn, (oh, ow)).copy()
     yn = np.broadcast_to(yn, (oh, ow)).copy()
     if dist is not None:
-        xd, yd = lens_bend_inverse(xn, yn, dist)
+        xd, yd = lens_bend(xn, yn, dist)
     else:
         xd, yd = xn, yn
     hw, hh = w / 2.0, h / 2.0
-    us = hw + fx * hw * xd + cx * hw
-    vs = hh + fy * hh * yd + cy * hh
+    us = hw + fx * hw * xd + cx * hw - 0.5
+    vs = hh + fy * hh * yd + cy * hh - 0.5
     inside = ((us >= 0.0) & (us <= w - 1.0)
               & (vs >= 0.0) & (vs <= h - 1.0))
     u0 = np.clip(np.floor(us).astype(np.int64), 0, max(w - 2, 0))
@@ -693,20 +741,34 @@ def undistort_jpeg12(path, cal, **kwargs):
     return undistort_image(img, cal, **kwargs)
 
 
-def hdr_merge(exposures, rel_exposures=None, saturation=2400, soft=800):
+# Where hdr_merge moves a pixel to the next darker exposure (brightest plane of
+# the brighter frame, 12-bit levels).  Measured on bilinear samples of 26
+# bracketed scans (docs/development/NOTES.md, Jan 1): the ratio between
+# neighbouring exposures stays at 3.9-4.0 in every plane up to about 3950 and
+# only breaks at the clip, so the fade sits just below it.
+HDR_SATURATION = 3600.0
+HDR_SOFT = 600.0
+
+
+def hdr_merge(exposures, rel_exposures=None, saturation=None, soft=None):
     """Merge bracketed 4-plane images ordered dark->mid->bright.
 
     exposures: list of (4,H,W) uint16 arrays; rel exposures default [1,4,16].
     Returns float32 (4,H,W) in units of the dark exposure.
 
     The exposure is chosen per pixel, not per plane: once any plane of a
-    pixel nears saturation (the sensor clips at about 4039), the other planes
-    of that pixel are no longer proportional to the light either, and red and
-    blue already turn non-linear from about 2000-2500 (blue can read 5-9x the
-    darker exposure instead of 4x), so the whole pixel comes from the next
-    darker exposure.  The change is faded in over ``soft``
-    levels below ``saturation`` of the pixel's brightest plane.
+    pixel clips (the sensor clips at about 4039), the other planes of that
+    pixel come from the next darker exposure too, so the colour of a pixel
+    never mixes exposures.  The change is faded in over ``soft`` levels below
+    ``saturation`` (default ``HDR_SATURATION``) of the pixel's brightest
+    plane.  Below the clip the sensor is linear (exposure ratios 3.9-4.0 in
+    every plane), so the brighter, less noisy frame is kept as long as
+    possible.
     """
+    if saturation is None:
+        saturation = HDR_SATURATION
+    if soft is None:
+        soft = HDR_SOFT
     if rel_exposures is None:
         rel_exposures = [1.0, 4.0, 16.0]
     imgs = [e.astype(np.float32) / r for e, r in zip(exposures, rel_exposures)]
@@ -722,11 +784,14 @@ def hdr_merge(exposures, rel_exposures=None, saturation=2400, soft=800):
 # calibration geometry
 # ---------------------------------------------------------------------------
 
-# Fitted calibration-frame -> scan-frame rotation for seq24 (see findings).
+# Scan axes (after undoing the head azimuth) -> head axes of the camera poses:
+# head x = Y, head y = Z (up), head z = X.
+Q_EXACT = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
+# An early fit to scan 1771, about 3 degrees off.  Kept for ``--q-fit``.
 Q_FIT = np.array(
     [
-        [0.03581, -0.99922, 0.01639],
-        [-0.05264, -0.01826, -0.99845],
+        [-0.03581, 0.99922, -0.01639],
+        [0.05264, 0.01826, 0.99845],
         [0.99797, 0.03489, -0.05325],
     ]
 )
@@ -740,19 +805,25 @@ def rot_z(a):
 def camera_pose(cal, azimuth, Q=None, head_sign=-1.0, use_translation=True):
     """Return world->camera rotation R_wc and translation t for a photo.
 
-    p_cam = R_wc @ p_world + t.  Head rotates around scan Z by azimuth.
+    p_cam = R_wc @ p_world + t, +z forward.  The head turns about scan Z by
+    ``azimuth``; ``Q`` (default :data:`Q_EXACT`) names its axes.  Without the
+    translation the camera sits on the head axis: 4-5 cm off for the photo
+    cameras, 12 cm for the thermal camera.
     """
     if Q is None:
-        Q = Q_FIT
+        Q = Q_EXACT
     R_wc = cal["R"] @ Q @ rot_z(head_sign * azimuth)
     t = cal["t"] if use_translation else np.zeros(3)
     return R_wc, t
 
 
 def lens_bend(x, y, distortion):
-    """Apply calibrated lens distortion to normalised camera coordinates.
+    """Lens distortion: pinhole ray (x/z, y/z) -> distorted image position.
 
-    ``distortion`` is the 10-float CamParam ``f4_distortion`` array:
+    This is the direction the stored numbers are meant for, in the axes of
+    the stored photo (docs/development/NOTES.md, Jan 2).
+
+    ``distortion`` is the 10-float ``f4_distortion`` array:
     ``[k1, k2, p1, p2, k3, kd1, kd2, kd3, p3, p4]`` (radial rational plus
     tangential terms).  Returns distorted ``(x, y)``.
     """
@@ -775,11 +846,9 @@ def lens_bend(x, y, distortion):
 
 
 def lens_bend_inverse(x, y, distortion, iters=8):
-    """Inverse of :func:`lens_bend` (undistorted ray -> distorted pixel).
+    """Inverse of :func:`lens_bend` (distorted image position -> pinhole ray).
 
-    The calibration array stored in the raw sequence is used as a correction
-    from pixel-style normalized coordinates to pinhole rays; projection uses
-    this inverse mapping.  Solved with vectorised Newton iterations.
+    Solved with vectorised Newton iterations.
     """
     if distortion is None:
         return x, y
@@ -835,10 +904,11 @@ def lens_bend_inverse(x, y, distortion, iters=8):
 
 
 def _frame_ray_limits(P, width, height, distortion, margin=1.25):
-    """Bounds on |x|, |y| of the undistorted rays that can reach the frame.
+    """Bounds on |x|, |y| of the rays that can reach the frame.
 
-    The frame border is mapped through :func:`lens_bend` (pixel -> ray) and
-    the largest ray coordinate seen is widened by ``margin``.
+    The frame border is mapped to rays with :func:`lens_bend_inverse` and the
+    largest coordinate widened by ``margin``.  Beyond it the lens model is not
+    valid: it can fold far rays back into the frame.
     """
     hw, hh = width / 2.0, height / 2.0
     fx, fy = P[0, 0] * hw, P[1, 1] * hh
@@ -848,7 +918,7 @@ def _frame_ray_limits(P, width, height, distortion, margin=1.25):
     vs = np.concatenate([np.zeros_like(t), np.full_like(t, height), t * height, t * height])
     xd = (us - cx) / (fx if abs(fx) > 1e-12 else 1e-12)
     yd = (vs - cy) / (fy if abs(fy) > 1e-12 else 1e-12)
-    xr, yr = lens_bend(xd, yd, distortion)
+    xr, yr = lens_bend_inverse(xd, yd, distortion, iters=30)
     lim_x = margin * float(max(np.max(np.abs(xr)), np.max(np.abs(xd))))
     lim_y = margin * float(max(np.max(np.abs(yr)), np.max(np.abs(yd))))
     if not (np.isfinite(lim_x) and np.isfinite(lim_y)):
@@ -856,14 +926,33 @@ def _frame_ray_limits(P, width, height, distortion, margin=1.25):
     return lim_x, lim_y
 
 
+def distort_rays(xn, yn, P, width, height, distortion):
+    """Apply :func:`lens_bend` to the rays near the frame.
+
+    Returns ``(x, y, near)``.  Rays well beyond the frame border
+    (``near`` False) keep their pinhole position and must not be used.
+    """
+    lim_x, lim_y = _frame_ray_limits(P, width, height, distortion)
+    near = (np.abs(xn) < lim_x) & (np.abs(yn) < lim_y)
+    if near.all():
+        bx, by = lens_bend(xn, yn, distortion)
+        return bx, by, near
+    x, y = xn.copy(), yn.copy()
+    if near.any():
+        x[near], y[near] = lens_bend(xn[near], yn[near], distortion)
+    return x, y, near
+
+
 def project_points(points_xyz, R_wc, t, P, width, height, *,
                    distortion=None, apply_distortion=True):
     """Project (N,3) points; returns dict u,v,z,inside (with 0.1m z guard).
 
-    When ``distortion`` (the CamParam ``f4_distortion`` array) is supplied,
-    calibrated lens distortion is applied to normalised camera coordinates
-    before mapping through P.  ``apply_distortion=False`` keeps the legacy
-    pinhole-only projection for comparison.
+    ``u`` and ``v`` run from 0 to ``width`` and ``height`` across the frame:
+    pixel ``i`` covers ``i..i+1``, so sample an image array at ``u - 0.5``.
+    When ``distortion`` (the ``f4_distortion`` array) is supplied, the
+    calibrated lens distortion is applied to the normalised camera
+    coordinates.  ``apply_distortion=False`` gives the plain pinhole
+    projection for comparison.
     """
     p = points_xyz.astype(np.float64) @ R_wc.T + t
     x, y, z = p[:, 0], p[:, 1], p[:, 2]
@@ -873,26 +962,8 @@ def project_points(points_xyz, R_wc, t, P, width, height, *,
     yn = np.where(good, y / zz, 0.0)
     hw, hh = width / 2.0, height / 2.0
     if apply_distortion and distortion is not None:
-        # The lens model is only worth evaluating near the frame.  Points whose
-        # pinhole ray lies well beyond the rays of the frame border cannot
-        # land inside it; they keep their pinhole coordinates (still outside).
-        # The Newton solve can also fail to converge for a ray near the edge of
-        # the lens model's valid range; such points are dropped, not guessed.
-        lim_x, lim_y = _frame_ray_limits(P, width, height, distortion)
-        near = good & (np.abs(xn) < lim_x) & (np.abs(yn) < lim_y)
-        good = near
-        if near.any():
-            idx = np.flatnonzero(near)
-            rx, ry = xn[idx], yn[idx]
-            bx, by = lens_bend_inverse(rx, ry, distortion)
-            fx, fy = lens_bend(bx, by, distortion)
-            solved = np.hypot(fx - rx, fy - ry) < 1e-4
-            xn = xn.copy()
-            yn = yn.copy()
-            xn[idx] = bx
-            yn[idx] = by
-            good = good.copy()
-            good[idx[~solved]] = False
+        xn, yn, near = distort_rays(xn, yn, P, width, height, distortion)
+        good = good & near
     u = hw + (P[0, 0] * hw) * xn + P[2, 0] * hw
     v = hh + (P[1, 1] * hh) * yn + P[2, 1] * hh
     inside = good & (u >= 0) & (u < width - 1e-3) & (v >= 0) & (v < height - 1e-3)
@@ -900,7 +971,11 @@ def project_points(points_xyz, R_wc, t, P, width, height, *,
 
 
 def sample_image_planes(img, u, v, bilinear=False):
-    """Sample (C,H,W) array at float (u,v).  Returns (N,C)."""
+    """Sample (C,H,W) array at float array indices (u,v).  Returns (N,C).
+
+    Pixel centres are at whole numbers here; for the ``u``, ``v`` of
+    :func:`project_points` pass ``u - 0.5``, ``v - 0.5`` with ``bilinear``.
+    """
     H, W = img.shape[1], img.shape[2]
     if bilinear:
         u0 = np.floor(u).astype(np.int32)
@@ -931,11 +1006,13 @@ def vignette_gain(cal, width, height, flip_x=False, flip_y=False,
                   per_channel=False):
     """Bilinear sample of the 32x24 RGB vignetting gain grid -> (H,W,3).
 
-    By default only the grid's green channel is used, for all three colour
-    channels: it corrects the brightness falloff without the grid's colour
-    differences, which made neighbouring cameras disagree in colour where
-    their photos overlap (see docs/development/NOTES.md, Dec 30).
-    ``per_channel=True`` applies the red/green/blue grids separately.
+    The grid is a table over the stored (sensor) pixels: for the x-mirrored
+    image the colour path samples, pass ``flip_x=True``.  With
+    ``per_channel=True`` the red, green and blue grids are applied separately
+    (what :func:`blend_point_colours` does by default, ``VIGNETTING =
+    "calibrated"``); by default only the grid's green channel is returned for
+    all three channels, the older use (``VIGNETTING = "green"``), see
+    docs/development/NOTES.md (Dec 30 and Jan 1).
 
     Results are cached by grid contents and size (a scan colours every photo
     once per chunk, all with the same few grids); the returned array is
@@ -976,6 +1053,44 @@ def _vignette_gain(grid, width, height, flip_x, flip_y):
             + grid[y0[:, None], x0[None, :] + 1] * dx * (1 - dy)
             + grid[y0[:, None] + 1, x0[None, :]] * (1 - dx) * dy
             + grid[y0[:, None] + 1, x0[None, :] + 1] * dx * dy)
+
+
+def column_offsets(cal, width=None):
+    """Per-column dark offsets of a photo camera, in 12-bit levels, or None.
+
+    The 2592-byte table stored with each photo camera (``cal["column_table"]``,
+    values 13-17) has one byte per sensor column; a stored photo
+    column ``j`` (1296 wide, stored orientation) covers bytes ``2j`` and
+    ``2j+1``.  Photos keep a column pattern that follows this table with a
+    slope of about one level per unit (docs/development/NOTES.md, Jan 1), so
+    the returned offsets are the pair means minus their overall mean: they
+    remove the pattern without moving the black level.
+    """
+    t = cal.get("column_table") if cal is not None else None
+    if t is None:
+        return None
+    b = np.asarray(t, dtype=np.float32).reshape(-1)
+    if b.size < 4 or b.size % 2:
+        return None
+    f = 0.5 * (b[0::2] + b[1::2])
+    if width is not None and f.size != int(width):
+        return None
+    return f - np.float32(f.mean())
+
+
+COLUMN_OFFSETS = True
+
+
+def remove_column_offsets(img, cal):
+    """Subtract :func:`column_offsets` from a stored-orientation (C,H,W) photo.
+
+    Returns float32, clipped at 0; the image is returned unchanged when the
+    camera has no table or the width does not match.
+    """
+    f = column_offsets(cal, img.shape[-1])
+    if f is None:
+        return img
+    return np.maximum(img.astype(np.float32) - f[None, None, :], 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1036,12 +1151,53 @@ def camera_rgb_from_raw(raw_planes, cal=None, white_balance=(1.0, 1.0, 1.0),
     return rgb.astype(np.float32)
 
 
-# Colour shading of the photo cameras, fitted on our own scans from where
-# neighbouring photos overlap (docs/development/NOTES.md, Dec 30): per camera,
-# log(R/G), log(B/G) and log(G) of a photo's error as a polynomial in image
-# position x = 2u/W - 1, y = 2v/H - 1 (in the mirrored image the blend uses),
-# terms 1, x, y, x^2, y^2, xy, r^4, x r^2, y r^2.
+# Remaining colour shading of the photo cameras after the calibrated
+# (per-channel, stored-orientation) vignetting grid, fitted on our own scans
+# from where neighbouring photos overlap (docs/development/NOTES.md, Jan 1):
+# per camera, log(R/G), log(B/G) and log(G) of a photo's error as a
+# polynomial in image position x = 2u/W - 1, y = 2v/H - 1 (in the mirrored
+# image the blend uses), terms 1, x, y, x^2, y^2, xy, r^4, x r^2, y r^2.
+# Robust least squares over the photo pairs of 33 scans of one scanner,
+# ridge 1e-2; every term stays within about 3%.
 PHOTO_SHADING = {
+    1: (
+        (-0.01062, +0.00404, -0.01574),
+        (+0.00794, -0.00125, +0.01236),
+        (-0.00770, -0.00081, -0.01402),
+        (-0.00649, +0.00000, -0.01152),
+        (+0.00193, +0.00523, -0.01160),
+        (-0.00382, -0.00417, -0.01719),
+        (+0.00583, +0.00019, -0.00405),
+        (+0.00148, +0.00126, +0.01588),
+        (+0.00051, +0.00113, -0.01133),
+    ),
+    2: (
+        (+0.00000, +0.00000, +0.00000),
+        (-0.00239, +0.00700, -0.00466),
+        (-0.00224, -0.00008, +0.00481),
+        (+0.02067, -0.01829, +0.02698),
+        (-0.00010, +0.00790, -0.00841),
+        (-0.00305, -0.00112, -0.00292),
+        (+0.01276, -0.00354, +0.00707),
+        (+0.00057, +0.00182, +0.00174),
+        (-0.00083, +0.00181, +0.00255),
+    ),
+    3: (
+        (-0.01331, +0.01168, -0.02055),
+        (+0.01205, -0.00674, +0.00887),
+        (-0.00481, +0.00033, -0.00393),
+        (-0.01077, +0.00306, -0.01907),
+        (+0.00868, +0.01416, -0.02753),
+        (+0.00005, +0.00061, -0.00123),
+        (+0.00563, +0.00247, +0.00159),
+        (+0.00721, -0.01143, +0.00605),
+        (+0.00262, +0.00166, -0.00053),
+    ),
+}
+
+# The same fit on top of the older vignetting use (green grid only, in the
+# mirrored orientation; VIGNETTING = "green"), docs/development/NOTES.md, Dec 30.
+PHOTO_SHADING_GREEN_GRID = {
     1: (
         (-0.02075, +0.00368, +0.05396),
         (+0.04189, -0.00818, -0.03079),
@@ -1086,12 +1242,19 @@ def _shading_basis(x, y):
 _SHADING_CACHE = {}
 
 
-def photo_shading_gain(cam_id, width, height):
-    """(H, W, 3) gains that remove a photo camera's colour shading (1 if unknown)."""
-    key = (int(cam_id), int(width), int(height))
+def photo_shading_gain(cam_id, width, height, table=None):
+    """(H, W, 3) gains that remove a photo camera's colour shading (1 if unknown).
+
+    ``table`` defaults to :data:`PHOTO_SHADING` (the residual after the
+    calibrated vignetting grid); pass :data:`PHOTO_SHADING_GREEN_GRID` for the
+    older green-grid use.
+    """
+    if table is None:
+        table = PHOTO_SHADING
+    key = (id(table), int(cam_id), int(width), int(height))
     g = _SHADING_CACHE.get(key)
     if g is None:
-        coef = PHOTO_SHADING.get(int(cam_id))
+        coef = table.get(int(cam_id))
         if coef is None:
             g = np.ones((height, width, 3), dtype=np.float32)
         else:
@@ -1108,8 +1271,21 @@ def photo_shading_gain(cam_id, width, height):
 
 
 HIGHLIGHTS = True
+# Vignetting: "calibrated" applies the stored per-channel grid at the stored
+# pixel (and SHADING the small residual PHOTO_SHADING); "green" is the older
+# use, the green grid in the mirrored orientation (with SHADING the
+# PHOTO_SHADING_GREEN_GRID fit); None switches vignetting off.
+VIGNETTING = "calibrated"
 SHADING = True
+# Use both green photo planes (1 and 3, the two green sites of the sensor) for
+# green; False uses plane 1 only, as before.
+GREEN_PLANES = "both"
 RAW_SATURATION = 4000.0
+# Output encoding of point colours: "srgb" scales the linear colour so the
+# scene's median luminance lands at MID_GREY and encodes it with the sRGB
+# curve; "linear" is the older fixed-scale linear output (``scale``).
+OUTPUT = "srgb"
+MID_GREY = 0.166
 
 
 def neutral_clipped(rgb, img, meta, saturation=RAW_SATURATION, soft=0.15):
@@ -1135,13 +1311,32 @@ TONE_KNEE = 200.0
 
 # Typical auto-neutral gains (r, b) on our scans and how far a scene may move
 # them (in log units, 0.15 = about 16%); see docs/development/NOTES.md, Dec 30.
+# No longer applied by default (see NEUTRAL_FULL_SHARE); kept for callers that
+# pass ``prior``/``limit``.
 NEUTRAL_PRIOR = (0.90, 0.97)
 NEUTRAL_LIMIT = 0.15
+# Confidence of the grey estimate: the share of the brighter half of the
+# scene's colours within NEUTRAL_SHARE_RADIUS (log chroma) of the estimated
+# grey.  The correction is applied with strength (share - NEUTRAL_SHARE_FLOOR)
+# / (NEUTRAL_FULL_SHARE - NEUTRAL_SHARE_FLOOR), clipped to 0..1 (gains **
+# strength), so a scene without clear white surfaces stays close to the
+# scanner's own white balance; docs/development/NOTES.md, Jan 1.
+NEUTRAL_SHARE_RADIUS = 0.08
+NEUTRAL_SHARE_FLOOR = 0.08
+NEUTRAL_FULL_SHARE = 0.55
+# Scenes with hardly any grey (a garden) give no usable estimate, and the
+# scanner's own white balance alone comes out pink.  Below a strength of
+# NEUTRAL_FALLBACK_RANGE[1] the missing part of the correction is filled with
+# these fixed gains (r, b), fully at NEUTRAL_FALLBACK_RANGE[0] and below.
+# They are the fixed gains used when no estimate is asked for; None switches
+# the fallback off.  docs/development/NOTES.md, Jan 2.
+NEUTRAL_FALLBACK = (0.8601, 1.0242)
+NEUTRAL_FALLBACK_RANGE = (0.20, 0.40)
 
 
 def auto_neutral_gains(cam_rgb, colour_matrix=None, trim=0.05,
                        radii=(0.30, 0.20, 0.12, 0.08), min_share=0.02,
-                       prior=None, limit=None):
+                       prior=None, limit=None, full_share=None, info=None):
     """Gains (r, 1, b) that make the scene's near-white surfaces grey in the output.
 
     ``cam_rgb`` are white-balanced camera colours, before the row-vector
@@ -1151,21 +1346,30 @@ def auto_neutral_gains(cam_rgb, colour_matrix=None, trim=0.05,
 
     The starting point is the median colour of the brightest quarter (a grey
     world over the whole scene is pulled off by a big coloured surface, such
-    as a green door).  The estimate is then refined, in steps with a shrinking chroma radius, from
-    the brighter half of the colours that lie near the current estimate of
-    grey (walls, ceilings, paper), so coloured surfaces stop steering it.
-    The brightest and darkest ``trim`` fraction (clipped lamps, black) is
-    always left out.  When too few near-grey colours are found the previous
-    estimate is kept.
+    as a green door).  The estimate is then refined, in steps with a
+    shrinking chroma radius, from the brighter half of the colours that lie
+    near the current estimate of grey (walls, ceilings, paper), so coloured
+    surfaces stop steering it.  The brightest and darkest ``trim`` fraction
+    (clipped lamps, black) is always left out.  When too few near-grey colours
+    are found the previous estimate is kept.
 
-    No scene statistic is right everywhere (cream tiles look like white
-    walls, sunlit streets are meant to look warm), so the result may move at
-    most ``limit`` (log units) from ``prior``, the typical gains on our scans.
+    How much of the correction is applied depends on how clear the estimate
+    is: the share of the brighter half of the colours within
+    ``NEUTRAL_SHARE_RADIUS`` of the grey estimate; at ``full_share`` (default
+    ``NEUTRAL_FULL_SHARE``) or more the full correction, at
+    ``NEUTRAL_SHARE_FLOOR`` or less none, in between ``gains ** strength``
+    with the strength rising linearly.  Scenes
+    without white surfaces (cream tiles, a sunlit street) then keep most of
+    the scanner's own white balance.  With hardly any grey (strength below
+    ``NEUTRAL_FALLBACK_RANGE``) the rest of the correction comes from the fixed
+    gains ``NEUTRAL_FALLBACK``.  ``prior`` and ``limit`` (log units)
+    additionally clamp the result around ``prior``, the older behaviour;
+    ``full_share=0`` applies the full correction.  ``info`` (a dict) receives
+    ``neutral_grey_cluster_share``, ``neutral_strength`` and
+    ``neutral_fallback`` (0..1, how much of the fixed gains was used).
     """
-    if prior is None:
-        prior = NEUTRAL_PRIOR
-    if limit is None:
-        limit = NEUTRAL_LIMIT
+    if full_share is None:
+        full_share = NEUTRAL_FULL_SHARE
     cam_rgb = np.asarray(cam_rgb, dtype=np.float64).reshape(-1, 3)
     target = np.ones(3)
     if colour_matrix is not None:
@@ -1194,10 +1398,26 @@ def auto_neutral_gains(cam_rgb, colour_matrix=None, trim=0.05,
         if near.sum() < max(10, min_share * len(c)):
             break
         est = np.median(chroma[near], axis=0)
-    gains = np.exp(-est)
+    share = float((np.abs(chroma[bright] - est).max(axis=1) < NEUTRAL_SHARE_RADIUS).mean())
+    if not full_share:
+        strength = 1.0
+    else:
+        lo = min(float(NEUTRAL_SHARE_FLOOR), 0.9 * float(full_share))
+        strength = float(np.clip((share - lo) / (float(full_share) - lo), 0.0, 1.0))
+    log_gains = -est * strength
+    fallback = 0.0
+    if NEUTRAL_FALLBACK is not None:
+        lo, hi = NEUTRAL_FALLBACK_RANGE
+        fallback = (1.0 - strength) * float(np.clip((hi - strength) / (hi - lo), 0.0, 1.0))
+        log_gains = log_gains + fallback * np.log(np.asarray(NEUTRAL_FALLBACK, dtype=np.float64))
+    gains = np.exp(log_gains)
     if limit is not None and prior is not None:
         lp = np.log(np.asarray(prior, dtype=np.float64))
         gains = np.exp(lp + np.clip(np.log(gains) - lp, -float(limit), float(limit)))
+    if info is not None:
+        info["neutral_grey_cluster_share"] = share
+        info["neutral_strength"] = strength
+        info["neutral_fallback"] = fallback
     return [float(np.clip(gains[0], 0.35, 2.8)), 1.0, float(np.clip(gains[1], 0.35, 2.8))]
 
 
@@ -1234,6 +1454,49 @@ def fit_highlights(out, limit=255.0):
     lum = np.minimum(lum[..., None], limit)
     t = np.clip((limit - lum) / np.maximum(mx - lum, 1e-6), 0.0, 1.0)
     return np.where(over, lum + (out - lum) * t, out)
+
+
+_LUMA = np.array([0.2126, 0.7152, 0.0722])
+
+
+def srgb_encode(x):
+    """sRGB transfer curve (IEC 61966-2-1) for linear values 0..1 -> 0..1."""
+    x = np.clip(np.asarray(x, dtype=np.float32), 0.0, 1.0)
+    return np.where(x <= 0.0031308, 12.92 * x,
+                    1.055 * np.power(x, 1.0 / 2.4) - 0.055).astype(np.float32)
+
+
+def auto_exposure(lin_rgb, mid_grey=None):
+    """Scale that puts the median luminance of linear colours at ``mid_grey``.
+
+    ``lin_rgb`` are output-space linear colours (after the colour matrix) of
+    the coloured points; returns 1.0 if there are none.
+    """
+    if mid_grey is None:
+        mid_grey = MID_GREY
+    lin = np.asarray(lin_rgb, dtype=np.float64).reshape(-1, 3)
+    y = lin @ _LUMA
+    y = y[np.isfinite(y) & (y > 0)]
+    if y.size == 0:
+        return 1.0
+    return float(mid_grey) / float(np.median(y))
+
+
+def encode_output(lin_rgb, exposure, highlights=None):
+    """Linear output colours * ``exposure`` -> sRGB-encoded uint8.
+
+    With ``highlights`` (default ``HIGHLIGHTS``) tones above ``TONE_KNEE``/255
+    are compressed by :func:`tone_shoulder` and colours brighter than white
+    are desaturated (:func:`fit_highlights`) before the sRGB curve.
+    """
+    if highlights is None:
+        highlights = HIGHLIGHTS
+    x = np.asarray(lin_rgb, dtype=np.float32) * np.float32(255.0 * float(exposure))
+    if highlights:
+        if TONE_KNEE:
+            x = tone_shoulder(x)
+        x = fit_highlights(x)
+    return np.clip(np.round(255.0 * srgb_encode(x / 255.0)), 0, 255).astype(np.uint8)
 
 
 def apply_colour_matrix(cam_rgb, colour_matrix, scale, neutral=(0.86, 1.0, 1.024)):
@@ -1535,17 +1798,64 @@ def fit_photometric_profile_to_target(ours_rgb, target_points, *,
     return profile
 
 
+def correct_photo(img, cal, meta, *, white_balance=None):
+    """Decoded photo planes (C, H, W) -> corrected linear camera RGB (H, W, 3).
+
+    Applies both green planes (``GREEN_PLANES``), vignetting and colour
+    shading (``VIGNETTING``, ``SHADING``), the photo's white balance (or the
+    given ``white_balance`` triple) and neutral clipped pixels
+    (``HIGHLIGHTS``).  Shared by point colouring and the photo panorama.
+    """
+    H, W = img.shape[1], img.shape[2]
+    rgb = img[:3].astype(np.float32).transpose(1, 2, 0)
+    if GREEN_PLANES == "both" and img.shape[0] >= 4:
+        rgb[:, :, 1] = 0.5 * (rgb[:, :, 1] + img[3].astype(np.float32))
+    if VIGNETTING == "calibrated":
+        if cal.get("vignette_grid") is not None:
+            rgb = rgb * vignette_gain(cal, W, H, per_channel=True,
+                                      flip_x=bool(cal.get("_mirrored", False)))
+        if SHADING:
+            shade = photo_shading_gain(meta["cam_id"], W, H)
+            # the fit is in the x-mirrored image
+            rgb = rgb * (shade if cal.get("_mirrored", False) else shade[:, ::-1])
+    elif VIGNETTING:
+        if cal.get("vignette_grid") is not None:
+            rgb = rgb * vignette_gain(cal, W, H)
+        if SHADING:
+            rgb = rgb * photo_shading_gain(meta["cam_id"], W, H,
+                                           table=PHOTO_SHADING_GREEN_GRID)
+    wb = white_balance if white_balance is not None else (
+        meta.get("white_balance_r", 1.0),
+        meta.get("white_balance_g", 1.0),
+        meta.get("white_balance_b", 1.0),
+    )
+    rgb = rgb * np.asarray(wb, dtype=np.float32)[None, None, :]
+    if HIGHLIGHTS:
+        rgb = neutral_clipped(rgb, img, meta)
+    return rgb
+
+
 def blend_point_colours(points_xyz, photo_items, cal_cameras, images, *,
                         Q=None, head_sign=-1.0, colour_matrix=None,
                         white_balance=None, scale=0.15, feather=0.12,
                         solve_gains=True, angle_power=1.0, fixed_gains=None,
                         neutral=None, apply_distortion=True, info=None,
                         occlusion=False, occlusion_tol=0.08,
-                        photometric_profile=None, blend=True):
+                        photometric_profile=None, blend=True, exposure=None):
     """Seam-free weighted blending of photos onto scan points.
 
     With ``blend=False`` every point takes its colour from the one photo
     with the highest weight (no blending across photo boundaries).
+
+    Each photo is corrected before sampling: vignetting and colour shading
+    (``VIGNETTING``, ``SHADING``), white balance, both green planes
+    (``GREEN_PLANES``) and clipped highlights (``HIGHLIGHTS``).  The blended
+    camera colour gets the ``neutral`` gains and the row-vector
+    ``colour_matrix``; with ``OUTPUT = "srgb"`` it is then multiplied by
+    ``exposure`` (default: :func:`auto_exposure` of these points, which puts
+    their median luminance at ``MID_GREY``) and sRGB-encoded, with
+    ``OUTPUT = "linear"`` multiplied by ``scale`` and written linearly.
+    ``info`` receives ``neutral_used`` and ``exposure``.
 
     points_xyz: (N,3) float array (scanner frame).
     photo_items: list of dicts with keys cam_id, azimuth, width, height,
@@ -1585,22 +1895,9 @@ def blend_point_colours(points_xyz, photo_items, cal_cameras, images, *,
         idx = np.nonzero(ins)[0]
         if idx.size == 0:
             continue
-        rgb = (img[:3].astype(np.float32).transpose(1, 2, 0))
-        if cal.get("vignette_grid") is not None:
-            g = vignette_gain(cal, W, H)
-            rgb = rgb * g
-        if SHADING:
-            rgb = rgb * photo_shading_gain(meta["cam_id"], W, H)
-        wb = white_balance if white_balance is not None else (
-            meta.get("white_balance_r", 1.0),
-            meta.get("white_balance_g", 1.0),
-            meta.get("white_balance_b", 1.0),
-        )
-        rgb = rgb * np.asarray(wb, dtype=np.float32)[None, None, :]
-        if HIGHLIGHTS:
-            rgb = neutral_clipped(rgb, img, meta)
-        pcol = sample_image_planes(rgb.transpose(2, 0, 1), u[idx], v[idx], bilinear=True)
-        o = np.array([(W / 2.0), (H / 2.0)])
+        rgb = correct_photo(img, cal, meta, white_balance=white_balance)
+        pcol = sample_image_planes(rgb.transpose(2, 0, 1), u[idx] - 0.5, v[idx] - 0.5,
+                                   bilinear=True)
         # angular weight: distance from principal point / half-diagonal
         r2 = ((u[idx] - W / 2.0) / (W / 2.0)) ** 2 + ((v[idx] - H / 2.0) / (H / 2.0)) ** 2
         ang_w = np.clip(1.0 - 0.5 * r2, 0.05, 1.0)
@@ -1650,7 +1947,7 @@ def blend_point_colours(points_xyz, photo_items, cal_cameras, images, *,
         den += w
     cam_rgb = num / np.maximum(den, 1e-6)[:, None]
     if isinstance(neutral, str) and neutral == "auto":
-        neutral = auto_neutral_gains(cam_rgb[den > 1e-6], colour_matrix)
+        neutral = auto_neutral_gains(cam_rgb[den > 1e-6], colour_matrix, info=info)
     neutral_used = ([1.0, 1.0, 1.0] if neutral is None
                     else [float(x) for x in neutral])
     if info is not None:
@@ -1660,12 +1957,20 @@ def blend_point_colours(points_xyz, photo_items, cal_cameras, images, *,
     if colour_matrix is None:
         # default identity
         colour_matrix = np.eye(3)
-    out = (cam_rgb @ colour_matrix.astype(np.float32)) * scale
-    if HIGHLIGHTS:
-        if TONE_KNEE:
-            out = tone_shoulder(out)
-        out = fit_highlights(out)
-    rgb8 = np.clip(np.round(out), 0, 255).astype(np.uint8)
+    lin = cam_rgb @ colour_matrix.astype(np.float32)
+    if OUTPUT == "srgb":
+        if exposure is None:
+            exposure = auto_exposure(lin[den > 1e-6])
+        if info is not None:
+            info["exposure"] = float(exposure)
+        rgb8 = encode_output(lin, exposure)
+    else:
+        out = lin * scale
+        if HIGHLIGHTS:
+            if TONE_KNEE:
+                out = tone_shoulder(out)
+            out = fit_highlights(out)
+        rgb8 = np.clip(np.round(out), 0, 255).astype(np.uint8)
     if photometric_profile is not None:
         rgb8 = apply_photometric_profile(rgb8, photometric_profile)
         if info is not None:
@@ -1739,32 +2044,55 @@ def seam_metric_grid(rgb, dom, row, col, col_span=10000):
 # high-level scan colouring (photos / thermal)
 # ---------------------------------------------------------------------------
 
-# Exact calibration-frame -> scan-frame axis convention (signed permutation).
-Q_EXACT = np.array([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]])
-# Thermal frame rotation (fitted to seq24 raw thermal vs target palette index).
-Q_THERMAL = np.array(
-    [[0.06526247370850974, -0.9972449014414384, 0.03526210536116511],
-     [0.023558684725522618, 0.03686741091622544, 0.9990424327256263],
-     [-0.9975899948874033, -0.06436925167647994, 0.025899836662814743]]
-)
+# The thermal camera's pose is stored like the photo cameras' (up to 0.2.3 this
+# was a rotation fitted to one scan); the name is kept for callers.
+Q_THERMAL = Q_EXACT
 
 
 def mirror_calibrations(cameras):
-    """Copy camera calibrations for sampling the stored (x-mirrored) JPEGs.
+    """Copy camera calibrations for sampling x-mirrored photos.
 
-    The stored JPEGs are mirrored relative to the calibrated image x-axis and
-    the projector samples with u -> W-1-u.  The vignetting grid is already in
-    the stored pixels' orientation and is left as it is: mirroring it made
-    overlapping photos disagree more in brightness (docs/development/NOTES.md,
-    Dec 30).  Kept so callers get independent copies.
+    ``R``, ``t``, ``P`` and the lens model are mirrored along, so a mirrored
+    image with a mirrored calibration gives the same colours as the stored
+    image with the calibration as parsed.  The copies are marked
+    ``"_mirrored": True``: the vignetting grid and the column offsets are
+    tables over the stored pixels, so :func:`blend_point_colours` looks them
+    up at the stored column (docs/development/NOTES.md, Jan 1).
     """
-    return {cid: dict(cal) for cid, cal in cameras.items()}
+    out = {}
+    for cid, cal in cameras.items():
+        c = dict(cal)
+        c["_mirrored"] = not cal.get("_mirrored", False)
+        if c.get("R") is not None:
+            c["R"] = np.array([-1.0, 1.0, 1.0])[:, None] * np.asarray(c["R"])
+        if c.get("t") is not None:
+            c["t"] = np.array([-1.0, 1.0, 1.0]) * np.asarray(c["t"])
+        if c.get("P") is not None:
+            c["P"] = np.array(c["P"], dtype=np.float64)
+            c["P"][2, 0] = -c["P"][2, 0]
+        if c.get("f4_distortion") is not None:
+            c["f4_distortion"] = np.array(c["f4_distortion"], dtype=np.float64)
+            c["f4_distortion"][3] = -c["f4_distortion"][3]     # the term even in x
+        out[cid] = c
+    return out
+
+
+def _reference_exposure(entries):
+    """Exposure the merged photo is expressed in: the position's metered
+    exposure (entry field 7.4) when stored, else the middle one present."""
+    for e in entries:
+        m = e["photo"].get("metered_exposure")
+        if m:
+            return float(m)
+    exps = sorted(float(e["photo"]["exposure"]) for e in entries)
+    return exps[len(exps) // 2]
 
 
 def photo_batches(entries, hdr=False):
     """Group RGB photo entries by (cam_id, azimuth) -> list of (meta, entries).
 
-    With hdr=False each batch is the mid-exposure photo for that position;
+    With hdr=False each batch is the photo taken at the position's metered
+    exposure (entry field 7.4; the middle exposure when it is not stored);
     with hdr=True the batch is the full dark->bright bracket (sorted by
     exposure) for HDR merging.
     """
@@ -1781,7 +2109,8 @@ def photo_batches(entries, hdr=False):
         if hdr and len(lst) >= 2:
             batches.append((lst[0]["photo"], lst))
         else:
-            mid = lst[len(lst) // 2]
+            ref = _reference_exposure(lst)
+            mid = min(lst, key=lambda d: abs(float(d["photo"]["exposure"]) - ref))
             batches.append((mid["photo"], [mid]))
     return batches
 
@@ -1803,15 +2132,21 @@ def recolour_points(points_xyz, seq, photo_entries, raw_dir, *, Q=None,
     metas = [b[0] for b in batches]
     images = []
     for meta, entries in batches:
+        cal = seq["cameras"].get(meta.get("cam_id")) if COLUMN_OFFSETS else None
         if len(entries) == 1:
             img = decode_jpeg12(os.path.join(raw_dir, f"dataentry_{entries[0]['entry_id']}.bin"))
+            if cal is not None:
+                img = remove_column_offsets(img, cal)
         else:
             imgs = [decode_jpeg12(os.path.join(raw_dir, f"dataentry_{e['entry_id']}.bin"))
                     for e in entries]
+            if cal is not None:
+                imgs = [remove_column_offsets(im, cal) for im in imgs]
             exps = [float(e["photo"]["exposure"]) for e in entries]
             rel = [x / exps[0] for x in exps]
-            img = hdr_merge(imgs, rel_exposures=rel) * rel[len(rel) // 2]
-            metas[len(images)] = dict(meta, _sat_scale=rel[len(rel) // 2])
+            f = _reference_exposure(entries) / exps[0]
+            img = hdr_merge(imgs, rel_exposures=rel) * np.float32(f)
+            metas[len(images)] = dict(meta, _sat_scale=f)
         if mirror_u:
             img = np.ascontiguousarray(img[:, :, ::-1])
         images.append(img)
@@ -1837,12 +2172,14 @@ def recolour_points(points_xyz, seq, photo_entries, raw_dir, *, Q=None,
 
 def _decode_photo_batches(photo_entries, raw_dir, *, hdr=False,
                           mirror_u=True, max_photos=None, decode_workers=None,
-                          decode_batch_size=32):
+                          decode_batch_size=32, cameras=None):
     """Decode/HDR-merge/flip photo batches using batched ffmpeg decoding.
 
     Unique JPEG paths are decoded in chunks via :func:`decode_jpeg12_batch`
     (one ffmpeg concat process per chunk) and chunks run concurrently up to
-    ``decode_workers``.  Returns ``(metas, images)`` in batch order.
+    ``decode_workers``.  With ``cameras`` (the sequence's calibrations) and
+    ``COLUMN_OFFSETS`` each frame's column offsets are removed before the
+    merge.  Returns ``(metas, images)`` in batch order.
     """
     batches = photo_batches(photo_entries, hdr=hdr)
     if max_photos is not None:
@@ -1868,29 +2205,71 @@ def _decode_photo_batches(photo_entries, raw_dir, *, hdr=False,
     chunks = [unique_paths[i:i + bs]
               for i in range(0, len(unique_paths), bs)]
     if w == 1 or len(chunks) == 1:
-        chunk_results = [decode_jpeg12_batch(c) for c in chunks]
+        chunk_results = [_decode_chunk_tolerant(c) for c in chunks]
     else:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(w, len(chunks))) as ex:
-            chunk_results = list(ex.map(decode_jpeg12_batch, chunks))
+            chunk_results = list(ex.map(_decode_chunk_tolerant, chunks))
     decoded = {}
     for chunk, arrs in zip(chunks, chunk_results):
         for p, arr in zip(chunk, arrs):
             decoded[p] = arr
     images = []
+    out_metas = []
     for _meta, entries in batches:
+        cal = (cameras or {}).get(_meta.get("cam_id")) if COLUMN_OFFSETS else None
+        # A photo that cannot be decoded (a damaged file) is left out: of a
+        # bracket the remaining exposures are merged, a position with none
+        # left is skipped, instead of failing the whole colouring.
+        ref_exp = _reference_exposure(entries)
+        ok = [(e, decoded.get(path_of_entry[e["entry_id"]])) for e in entries]
+        ok = [(e, im) for e, im in ok if im is not None]
+        if not ok:
+            continue
         if len(entries) == 1:
-            img = decoded[path_of_entry[entries[0]["entry_id"]]]
+            img = ok[0][1]
+            if cal is not None:
+                img = remove_column_offsets(img, cal)
+            meta = _meta
+        elif len(ok) == 1:
+            img = ok[0][1]
+            if cal is not None:
+                img = remove_column_offsets(img, cal)
+            # in the units of the metered exposure, like a full merge
+            f = ref_exp / float(ok[0][0]["photo"]["exposure"])
+            img = img.astype(np.float32) * np.float32(f)
+            meta = dict(_meta, _sat_scale=f)
         else:
-            imgs = [decoded[path_of_entry[e["entry_id"]]] for e in entries]
-            exps = [float(e["photo"]["exposure"]) for e in entries]
+            imgs = [im for _e, im in ok]
+            if cal is not None:
+                imgs = [remove_column_offsets(im, cal) for im in imgs]
+            exps = [float(e["photo"]["exposure"]) for e, _im in ok]
             rel = [x / exps[0] for x in exps]
-            img = hdr_merge(imgs, rel_exposures=rel) * rel[len(rel) // 2]
-            metas[len(images)] = dict(_meta, _sat_scale=rel[len(rel) // 2])
+            f = ref_exp / exps[0]
+            img = hdr_merge(imgs, rel_exposures=rel) * np.float32(f)
+            meta = dict(_meta, _sat_scale=f)
         if mirror_u:
             img = np.ascontiguousarray(img[:, :, ::-1])
         images.append(img)
-    return metas, images
+        out_metas.append(meta)
+    return out_metas, images
+
+
+def _decode_chunk_tolerant(paths):
+    """:func:`decode_jpeg12_batch`, with ``None`` for files that fail to decode."""
+    try:
+        return decode_jpeg12_batch(paths)
+    except RuntimeError:
+        out = []
+        for p in paths:
+            try:
+                out.append(decode_jpeg12(p))
+            except RuntimeError as exc:
+                import warnings
+                warnings.warn(f"photo {os.path.basename(p)} skipped: cannot decode it ({exc})",
+                              stacklevel=2)
+                out.append(None)
+        return out
 
 
 def _prepare_photo_data(photo_entries, seq, raw_dir, *, Q=None, hdr=False,
@@ -1900,7 +2279,8 @@ def _prepare_photo_data(photo_entries, seq, raw_dir, *, Q=None, hdr=False,
         Q = Q_EXACT
     metas, images = _decode_photo_batches(
         photo_entries, raw_dir, hdr=hdr, mirror_u=mirror_u,
-        max_photos=max_photos, decode_workers=decode_workers)
+        max_photos=max_photos, decode_workers=decode_workers,
+        cameras=seq.get("cameras"))
     cams = mirror_calibrations(seq["cameras"]) if mirror_u else seq["cameras"]
     cm = None
     for cid in (3, 2, 1):
@@ -1973,6 +2353,7 @@ def recolour_scan(points_xyz, seq, photo_entries, raw_dir, *, Q=None,
     # "auto" neutral gains are fixed once for the whole scan from a random
     # sample: solving them per chunk gave every chunk its own colour cast,
     # seen as hard horizontal bands at chunk boundaries.
+    exposure = None
     if isinstance(neutral, str) and neutral == "auto" and N > 0:
         rng = np.random.default_rng(1)
         n_s = min(gain_sample, N)
@@ -1985,6 +2366,27 @@ def recolour_scan(points_xyz, seq, photo_entries, raw_dir, *, Q=None,
             apply_distortion=apply_distortion, info=probe,
             occlusion=occlusion, occlusion_tol=occlusion_tol, blend=blend)
         neutral = tuple(probe.get("neutral_used", (1.0, 1.0, 1.0)))
+        exposure = probe.get("exposure")
+        if info is not None:
+            for k in ("neutral_grey_cluster_share", "neutral_strength"):
+                if k in probe:
+                    info[k] = probe[k]
+    # Like the neutral gains, the output exposure is fixed once per scan
+    # (from the same sample when the neutral gains were estimated above).
+    if OUTPUT == "srgb" and exposure is None and N > 0:
+        rng = np.random.default_rng(2)
+        n_s = min(gain_sample, N)
+        sub = rng.choice(N, n_s, replace=False) if n_s < N else np.arange(N)
+        probe = {}
+        blend_point_colours(
+            points_xyz[sub], metas, cams, images, Q=Q, colour_matrix=cm,
+            scale=scale, feather=feather, solve_gains=False,
+            angle_power=angle_power, fixed_gains=gains, neutral=neutral,
+            apply_distortion=apply_distortion, info=probe,
+            occlusion=occlusion, occlusion_tol=occlusion_tol, blend=blend)
+        exposure = probe.get("exposure")
+    if info is not None and exposure is not None:
+        info["exposure"] = float(exposure)
     rgb = np.zeros((N, 3), dtype=np.uint8)
     coloured = np.zeros(N, dtype=bool)
     dom = np.full(N, -1, dtype=np.int16)
@@ -1998,7 +2400,8 @@ def recolour_scan(points_xyz, seq, photo_entries, raw_dir, *, Q=None,
             angle_power=angle_power, fixed_gains=gains, neutral=neutral,
             apply_distortion=apply_distortion, info=info,
             occlusion=occlusion, occlusion_tol=occlusion_tol,
-            photometric_profile=photometric_profile, blend=blend)
+            photometric_profile=photometric_profile, blend=blend,
+            exposure=exposure)
         rgb[start:stop] = rgb_c
         has_c = w_c.sum(1) > 0
         coloured[start:stop] = has_c
@@ -2011,9 +2414,42 @@ def recolour_scan(points_xyz, seq, photo_entries, raw_dir, *, Q=None,
         info["metas"] = metas
     return rgb, coloured, gains, metas, _seam_finalize(acc), dom
 
+# Palette range of a thermal export: these percentiles of the raw values the
+# scan's points receive.  The fixed THERMAL_RAW_LOW/HIGH come from one scan
+# (seq 24) and turn every frame of a warmer or colder scene black or white;
+# the reference exports use a different range for 32 of 33 scans, close to
+# these percentiles (docs/development/NOTES.md, Jan 1).
+THERMAL_LOW_PERCENTILE = 2.0
+THERMAL_HIGH_PERCENTILE = 98.0
+
+
+def thermal_range(raw_values, low_pct=None, high_pct=None):
+    """Robust palette range ``(raw_low, raw_high)`` of thermal raw values.
+
+    Falls back to ``THERMAL_RAW_LOW``/``THERMAL_RAW_HIGH`` when there are no
+    values; a degenerate range is widened to at least 100 raw units (1 K).
+    """
+    low_pct = THERMAL_LOW_PERCENTILE if low_pct is None else float(low_pct)
+    high_pct = THERMAL_HIGH_PERCENTILE if high_pct is None else float(high_pct)
+    v = np.asarray(raw_values, dtype=np.float64).reshape(-1)
+    v = v[np.isfinite(v)]
+    if v.size == 0:
+        return THERMAL_RAW_LOW, THERMAL_RAW_HIGH
+    lo, hi = (float(x) for x in np.percentile(v, [low_pct, high_pct]))
+    if hi - lo < 100.0:
+        mid = 0.5 * (lo + hi)
+        lo, hi = mid - 50.0, mid + 50.0
+    return lo, hi
+
+
 def thermal_colours(points_xyz, seq, thermal_entries, raw_dir, *, Q=None,
-                    mirror_u=False, rule="minr2"):
-    """Project Lepton thermal frames and map palette -> (rgb, seen_mask)."""
+                    mirror_u=False, rule="minr2", raw_low=None, raw_high=None,
+                    info=None):
+    """Project Lepton thermal frames and map palette -> (rgb, seen_mask).
+
+    ``raw_low``/``raw_high`` default to :func:`thermal_range` of the values
+    the points receive; ``info`` (a dict) gets the range used.
+    """
     if Q is None:
         Q = Q_THERMAL
     cal = seq["cameras"][4]
@@ -2021,6 +2457,7 @@ def thermal_colours(points_xyz, seq, thermal_entries, raw_dir, *, Q=None,
     rgb = np.full((N, 3), NO_IR_RGB, dtype=np.uint8)
     best = np.full(N, np.inf, dtype=np.float32)
     seen = np.zeros(N, dtype=bool)
+    values = np.zeros(N, dtype=np.float64)
     for d in thermal_entries:
         p = d.get("photo")
         if not p:
@@ -2035,7 +2472,7 @@ def thermal_colours(points_xyz, seq, thermal_entries, raw_dir, *, Q=None,
         u = pr["u"][ii]
         v = pr["v"][ii]
         if mirror_u:
-            u = 159.0 - u
+            u = 160.0 - u
         r2 = ((u - 80.0) / 80.0) ** 2 + ((v - 60.0) / 60.0) ** 2
         if rule == "first":
             keep = ~seen[ii]
@@ -2046,10 +2483,18 @@ def thermal_colours(points_xyz, seq, thermal_entries, raw_dir, *, Q=None,
         jj = ii[keep]
         ui = np.clip(u[keep].astype(int), 0, 159)
         vi = np.clip(v[keep].astype(int), 0, 119)
-        raw = fr[vi, ui].astype(np.float64)
-        rgb[jj] = thermal_palette(raw)
+        values[jj] = fr[vi, ui].astype(np.float64)
         best[jj] = r2[keep]
         seen[jj] = True
+    if raw_low is None or raw_high is None:
+        lo, hi = thermal_range(values[seen])
+        raw_low = lo if raw_low is None else raw_low
+        raw_high = hi if raw_high is None else raw_high
+    if seen.any():
+        rgb[seen] = thermal_palette(values[seen], raw_low, raw_high)
+    if info is not None:
+        info["raw_low"] = float(raw_low)
+        info["raw_high"] = float(raw_high)
     return rgb, seen
 
 
@@ -2058,12 +2503,13 @@ def alignment_correlation(points_xyz, target_rgb, seq, photo_entries, raw_dir, *
     """Mean weighted correlation between projected photo grey and target grey.
 
     Returns dict(mean_corr, n_photos, per_photo).  Uses target RGB only as a
-    verification reference (not needed to render colours).
+    verification reference (not needed to render colours).  ``mirror_u`` is
+    accepted for compatibility; it has no effect on the result.
     """
     if Q is None:
         Q = Q_EXACT
     batches = photo_batches(photo_entries, hdr=False)
-    cams = mirror_calibrations(seq["cameras"]) if mirror_u else seq["cameras"]
+    cams = seq["cameras"]            # the photos are sampled as stored
     tgt_g = target_rgb.mean(axis=1).astype(np.float32)
     per = []
     for meta, entries in batches:
@@ -2086,10 +2532,8 @@ def alignment_correlation(points_xyz, target_rgb, seq, photo_entries, raw_dir, *
               meta.get("white_balance_b", 1.0))
         rgb = rgb * np.asarray(wb, dtype=np.float32)[None, None, :]
         ii = np.nonzero(ins)[0]
-        u = pr["u"][ii]
-        if mirror_u:
-            u = W - 1 - u
-        col = sample_image_planes(rgb.transpose(2, 0, 1), u, pr["v"][ii], bilinear=True)
+        col = sample_image_planes(rgb.transpose(2, 0, 1), pr["u"][ii] - 0.5,
+                                  pr["v"][ii] - 0.5, bilinear=True)
         g1 = col.mean(1)
         g2 = tgt_g[ii]
         if g1.std() < 1e-3 or g2.std() < 1e-3:
@@ -2134,9 +2578,10 @@ __all__ = [
     "decode_jpeg12_batch", "decode_thermal", "undistort_image",
     "undistort_jpeg12",
     "hdr_merge", "Q_FIT", "rot_z", "camera_pose", "lens_bend",
-    "lens_bend_inverse", "project_points",
+    "lens_bend_inverse", "camera_model", "distort_rays", "project_points",
     "sample_image_planes", "vignette_gain", "THERMAL_KNOTS",
     "THERMAL_ANCHORS", "NO_IR_RGB", "THERMAL_RAW_LOW", "THERMAL_RAW_HIGH",
+    "THERMAL_LOW_PERCENTILE", "THERMAL_HIGH_PERCENTILE", "thermal_range",
     "thermal_palette",
     "camera_rgb_from_raw", "apply_colour_matrix", "blend_point_colours",
     "apply_photometric_profile", "fit_photometric_profile",

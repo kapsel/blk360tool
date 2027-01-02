@@ -45,18 +45,18 @@ def test_projection_culling_matches_full_lens_model():
     z = pts[:, 2]
     good = z > 0.1
     zz = np.where(good, z, 1.0)
-    xn, yn = acl.lens_bend_inverse(np.where(good, pts[:, 0] / zz, 0.0),
-                                   np.where(good, pts[:, 1] / zz, 0.0), dist)
+    xn, yn = acl.lens_bend(np.where(good, pts[:, 0] / zz, 0.0),
+                           np.where(good, pts[:, 1] / zz, 0.0), dist)
     hw, hh = W / 2.0, H / 2.0
     u = hw + P[0, 0] * hw * xn + P[2, 0] * hw
     v = hh + P[1, 1] * hh * yn + P[2, 1] * hh
     inside = good & (u >= 0) & (u < W - 1e-3) & (v >= 0) & (v < H - 1e-3)
-    # Far outside the frame the Newton solve need not converge and can land a
-    # point "inside" by accident; culling drops exactly those.
-    bx, by = acl.lens_bend(xn, yn, dist)
-    solved = np.hypot(bx - pts[:, 0] / zz, by - pts[:, 1] / zz) < 1e-4
-    assert (inside & solved).sum() > 1000
-    assert np.array_equal(got["inside"], inside & solved)
+    # Far outside the frame the lens formula can fold a ray back into it;
+    # culling drops exactly those.
+    r = np.hypot(pts[:, 0] / zz, pts[:, 1] / zz)
+    near = r < 1.5
+    assert (inside & near).sum() > 1000
+    assert np.array_equal(got["inside"], inside & near)
     ok = got["inside"]
     assert np.allclose(got["u"][ok], u[ok], atol=1e-6)
     assert np.allclose(got["v"][ok], v[ok], atol=1e-6)

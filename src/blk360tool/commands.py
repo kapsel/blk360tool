@@ -1258,7 +1258,11 @@ def cmd_convert(args):
             occlusion=getattr(args, "occlusion", False),
             occlusion_tol=getattr(args, "occlusion_tol", 0.08),
             photometric_profile=photo_profile, tune_to_target=tune_target,
-            grade=grade or None,
+            grade=grade or None, geometry=getattr(args, "geometry", None),
+            check_alignment=getattr(args, "check_alignment", True),
+            correct_alignment=getattr(args, "correct_alignment", False),
+            range_smoothing=getattr(args, "range_smoothing", False),
+            signal_ranges=getattr(args, "signal_ranges", None),
         )
     except Exception as exc:
         raise
@@ -1355,10 +1359,10 @@ def cmd_calibrate(args):
             scan_index=getattr(args, "scan_index", None), refine=refine)
         fit.setdefault("method", "target_fit")
     else:
-        from .auto_calibration import calibrate_from_raw_metadata
-        fit = calibrate_from_raw_metadata(bin_path, raw_dir=args.raw_dir,
-                                          seq=seq, scan=scan)
-        fit["method"] = "raw_metadata"
+        from .scanner_calibration import calibrate_scan
+        fit, notes = calibrate_scan(bin_path, raw_dir=args.raw_dir, seq=seq)
+        if notes:
+            fit["warnings"] = notes
     rep = {"command": "calibrate", "bin": bin_path, "target": target,
            "sequence": seq, "scan": scan, **fit}
     _emit_report(rep, args.out)

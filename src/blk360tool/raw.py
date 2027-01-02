@@ -23,6 +23,8 @@ from ._intensity_lut import F_KNOTS
 START = 0
 
 # Exact range law: metres = A * U + B[2*mode + parity_eff].
+# RANGE_A holds for every scan.  RANGE_B and BETA_C0 were fitted to one scan of
+# one scanner and are only a last resort: use scanner_calibration.
 RANGE_A = 0.0002286580115634195
 RANGE_B = np.array([
     -22.103856320958172, -22.117758146530495,
@@ -209,9 +211,92 @@ def _split_encoder(encoder):
             "a4": a4, "c4": c4.astype(np.float64), "a4u": a4u}
 
 
+def _angle_at(ticks, c, a):
+    """Encoder angle at clock times, continued linearly outside the log."""
+    out = np.interp(ticks, c, a)
+    if len(c) > 1:
+        for outside, i, j in ((ticks < c[0], 0, 1), (ticks > c[-1], -1, -2)):
+            if outside.any():
+                slope = (a[j] - a[i]) / (c[j] - c[i])
+                out[outside] = a[i] + slope * (ticks[outside] - c[i])
+    return out
+
+
+def cyclic_range(distance, parity, mirror_model, range_a=RANGE_A):
+    """Stored cyclic range error of each channel (metres), or 0.
+
+    Periodic in 8192 range ticks; ``distance`` is ``A`` times the ticks since
+    the zero point of the tables.
+    """
+    tables = mirror_model.get("cyclic_range")
+    if not tables:
+        return 0.0
+    unit = 2048.0 * range_a
+    phase = np.mod(np.asarray(distance, dtype=np.float64) / unit, 4.0)
+    return unit * np.where(
+        np.asarray(parity) == 0,
+        np.interp(phase, tables[0]["x"], tables[0]["y"]),
+        np.interp(phase, tables[1]["x"], tables[1]["y"]))
+
+
+def mirror_model_range(ticks, distance, parity, mirror_model, *,
+                       range_a=RANGE_A, mode=None):
+    """Apply the range terms of a mirror model to ``A*U + B`` (metres).
+
+    ``range_drift`` follows the scanner's own base through the scan;
+    ``cyclic_range`` is the stored error of each channel, periodic in 8192
+    range ticks.  It counts from the raw range of the base, which lies at
+    ``cyclic_origin[2*mode + parity]``; without that (or without ``mode``) it
+    counts from range zero.  Any of the three may be missing.
+    """
+    out = np.asarray(distance, dtype=np.float64)
+    drift = mirror_model.get("range_drift")
+    if drift:
+        out = out + np.interp(ticks, drift["ticks"], drift["metres"])
+    origin = mirror_model.get("cyclic_origin")
+    beyond = out
+    if origin is not None and mode is not None:
+        beyond = out - np.asarray(origin, dtype=np.float64)[
+            2 * np.asarray(mode) + np.asarray(parity)]
+    return out + cyclic_range(beyond, parity, mirror_model, range_a)
+
+
+def mirror_model_points(beta, head, path, mirror_model):
+    """Cartesian points from mirror angle, head angle and optical path.
+
+    The beam leaves the head at ``beam_offset`` (forward, up) from the
+    mirror axis, almost along that axis, and is reflected by a mirror that
+    turns by ``beta`` about it.  The stored angles say how far beam, mirror
+    and axis are from ideal.  The path counts from the point abreast of the
+    mirror centre, so the part before the mirror, which changes with
+    ``beta``, is subtracted.
+    """
+    m1, m2 = mirror_model["beam_direction"]
+    tilt = mirror_model["mirror_angle"]
+    lean = mirror_model["axis_angle"] - math.pi / 2.0
+    forward, up = mirror_model["beam_offset"]
+    i = np.array([-1.0, math.pi - m1, m2])
+    i /= np.sqrt(i @ i)
+    nx = math.cos(tilt)
+    ny = math.sin(tilt) * np.cos(beta)
+    nz = math.sin(tilt) * np.sin(beta)
+    along = i[0] * nx + i[1] * ny + i[2] * nz
+    before = -(forward * ny + up * nz) / along
+    after = np.asarray(path, dtype=np.float64) - before
+    # Head frame: x sideways, y forward, z up.
+    x = before * i[0] + after * (i[0] - 2.0 * along * nx)
+    y = forward + before * i[1] + after * (i[1] - 2.0 * along * ny)
+    z = up + before * i[2] + after * (i[2] - 2.0 * along * nz)
+    cl, sl = math.cos(lean), math.sin(lean)
+    x, z = x * cl + z * sl, z * cl - x * sl
+    ca, sa = np.cos(head), np.sin(head)
+    return x * sa - y * ca, -x * ca - y * sa, z
+
+
 def _decode_payload(payload, enc, row_offset=None, range_a=RANGE_A,
                     range_b=RANGE_B, beta_c0=BETA_C0, include_model=False,
-                    r_grid=R_GRID, c_grid=C_GRID, step=STEP):
+                    r_grid=R_GRID, c_grid=C_GRID, step=STEP,
+                    mirror_model=None, range_shift=None):
     """Decode one type-9 payload to 8192 candidate point slots."""
     hdr, L, V = tokenize_payload(payload)
     n = len(L)
@@ -340,7 +425,13 @@ def _decode_payload(payload, enc, row_offset=None, range_a=RANGE_A,
     row = sgrid // c_grid - row_offset
     col = np.mod(sgrid, c_grid)
     cell = row * c_grid + col
-    fov = np.sin(theta2 - BETA_C0) >= FOV_SIN_MIN
+    if mirror_model is None:
+        beta = theta2 - beta_c0
+    else:
+        beta = (_angle_at(T - float(mirror_model["shot_delay"]),
+                          enc["c2"], enc["a2u"])
+                + mirror_model["mirror_zero"])
+    fov = np.sin(beta) >= FOV_SIN_MIN
 
     # State arrays for header points V0, W and body tokens.
     Uall = np.empty(n + 2, dtype=np.int64)
@@ -354,12 +445,22 @@ def _decode_payload(payload, enc, row_offset=None, range_a=RANGE_A,
         raise ValueError("unsupported token mode 3 in type-9 payload")
     R = range_a * Uall + range_b[2 * Mall + parity]
 
-    beta = theta2 - beta_c0
-    cb, sb = np.cos(beta), np.sin(beta)
-    ca, sa = np.cos(theta4), np.sin(theta4)
-    X = (-R * cb * ca).astype(np.float32)
-    Y = (-R * cb * sa).astype(np.float32)
-    Z = (R * sb).astype(np.float32)
+    # Cells, validity and intensity below keep using the plain range R.
+    path = R
+    if mirror_model is not None:
+        path = mirror_model_range(T.astype(np.float64), R, parity,
+                                  mirror_model, range_a=range_a, mode=Mall)
+    if range_shift is not None:
+        path = path + range_shift
+    if mirror_model is None:
+        cb, sb = np.cos(beta), np.sin(beta)
+        ca, sa = np.cos(theta4), np.sin(theta4)
+        X, Y, Z = -path * cb * ca, -path * cb * sa, path * sb
+    else:
+        X, Y, Z = mirror_model_points(beta, theta4, path, mirror_model)
+    X = X.astype(np.float32)
+    Y = Y.astype(np.float32)
+    Z = Z.astype(np.float32)
 
     # Intensity: exact 256-knot range response * scaled state, clipped to [0,1].
     Tval = (Sall + np.floor(Sall / 16.0) / 16.0) / (4.0 ** Mall)
@@ -385,9 +486,10 @@ def _decode_payload(payload, enc, row_offset=None, range_a=RANGE_A,
         "_s255_row": row[s255], "_s255_col": col[s255],
     }
     if include_model:
-        out.update({"theta2": theta2, "theta4": theta4,
+        out.update({"theta2": theta2, "theta4": theta4, "T": T,
                     "U": Uall, "mode": Mall, "parity": parity,
-                    "S": Sall, "valid_s": valid_s})
+                    "S": Sall, "valid_s": valid_s,
+                    "sentinel": sent_full, "after": after})
     return out
 
 
@@ -441,19 +543,20 @@ _PROC_WORKER_STATE = None
 
 
 def _proc_worker_init(enc, row_offset, ra, rb, bc, include_model,
-                      r_grid, c_grid, step):
+                      r_grid, c_grid, step, mirror_model=None):
     global _PROC_WORKER_STATE
     _PROC_WORKER_STATE = (enc, row_offset, ra, rb, bc, include_model,
-                          r_grid, c_grid, step)
+                          r_grid, c_grid, step, mirror_model)
 
 
-def _proc_worker_decode(payload):
+def _proc_worker_decode(payload, range_shift=None):
     (enc, row_offset, ra, rb, bc, include_model,
-     r_grid, c_grid, step) = _PROC_WORKER_STATE
+     r_grid, c_grid, step, mirror_model) = _PROC_WORKER_STATE
     return _decode_payload(payload, enc, row_offset=row_offset,
                            range_a=ra, range_b=rb, beta_c0=bc,
                            include_model=include_model,
-                           r_grid=r_grid, c_grid=c_grid, step=step)
+                           r_grid=r_grid, c_grid=c_grid, step=step,
+                           mirror_model=mirror_model, range_shift=range_shift)
 
 
 def iter_decode_payload_chunks(payloads, encoder, *, chunk_payloads=64,
@@ -461,7 +564,8 @@ def iter_decode_payload_chunks(payloads, encoder, *, chunk_payloads=64,
                                beta_c0=None, return_model=False,
                                progress=None, workers=None, drop_isolated=False,
                                invalid_state_sink=None, r_grid=R_GRID,
-                               c_grid=C_GRID, step=None):
+                               c_grid=C_GRID, step=None, mirror_model=None,
+                               range_shift=None):
     """Stream decoded point chunks payload-by-payload.
 
     Yields dicts with the same fields as :func:`decode_payloads` every
@@ -475,6 +579,10 @@ def iter_decode_payload_chunks(payloads, encoder, *, chunk_payloads=64,
         raise ValueError("streaming decode does not support drop_isolated")
     if len(payloads) == 0:
         raise ValueError("no type-9 payloads supplied")
+    if range_shift is None:
+        range_shift = [None] * len(payloads)
+    elif len(range_shift) != len(payloads):
+        raise ValueError("range_shift needs one array per payload")
     enc = _split_encoder(encoder)
     ra = RANGE_A if range_a is None else float(range_a)
     rb = RANGE_B if range_b is None else np.asarray(range_b, dtype=np.float64)
@@ -485,7 +593,9 @@ def iter_decode_payload_chunks(payloads, encoder, *, chunk_payloads=64,
     first = _decode_payload(payloads[0], enc, row_offset=None,
                             range_a=ra, range_b=rb, beta_c0=bc,
                             include_model=return_model,
-                            r_grid=r_grid, c_grid=c_grid, step=step)
+                            r_grid=r_grid, c_grid=c_grid, step=step,
+                            mirror_model=mirror_model,
+                            range_shift=range_shift[0])
     row_offset = first["row_offset"]
 
     keys = ("X", "Y", "Z", "I", "row", "col")
@@ -527,7 +637,8 @@ def iter_decode_payload_chunks(payloads, encoder, *, chunk_payloads=64,
             return
         while nxt[0] < len(payloads) and len(pending) < max(2, int(workers) * 2):
             idx = nxt[0]
-            pending[idx] = ex.submit(_proc_worker_decode, payloads[idx])
+            pending[idx] = ex.submit(_proc_worker_decode, payloads[idx],
+                                     range_shift[idx])
             nxt[0] += 1
 
     if workers is not None and int(workers) > 1:
@@ -535,7 +646,7 @@ def iter_decode_payload_chunks(payloads, encoder, *, chunk_payloads=64,
         ex = ProcessPoolExecutor(
             max_workers=int(workers), initializer=_proc_worker_init,
             initargs=(enc, row_offset, ra, rb, bc, return_model,
-                      r_grid, c_grid, step))
+                      r_grid, c_grid, step, mirror_model))
         fill()
 
     try:
@@ -550,7 +661,9 @@ def iter_decode_payload_chunks(payloads, encoder, *, chunk_payloads=64,
                 arrs = _decode_payload(payloads[pi], enc, row_offset=row_offset,
                                        range_a=ra, range_b=rb, beta_c0=bc,
                                        include_model=return_model,
-                                       r_grid=r_grid, c_grid=c_grid, step=step)
+                                       r_grid=r_grid, c_grid=c_grid, step=step,
+                                       mirror_model=mirror_model,
+                                       range_shift=range_shift[pi])
             if invalid_state_sink is not None:
                 invalid_state_sink[0].append(arrs["_s255_row"])
                 invalid_state_sink[1].append(arrs["_s255_col"])
@@ -612,7 +725,8 @@ def decode_payloads(payloads, encoder, *, validity=True, drop_isolated=False,
                     range_a=None, range_b=None, beta_c0=None,
                     return_model=False, progress=None, workers=None,
                     collect_invalid_state=False, r_grid=R_GRID,
-                    c_grid=C_GRID, step=None):
+                    c_grid=C_GRID, step=None, mirror_model=None,
+                    range_shift=None):
     """Decode type-9 payloads into point arrays.
 
     Parameters
@@ -631,6 +745,15 @@ def decode_payloads(payloads, encoder, *, validity=True, drop_isolated=False,
     workers : int or None
         Optional thread parallelism for payload decoding (same deterministic
         output; see :func:`iter_decode_payload_chunks`).
+    mirror_model : dict or None
+        Geometry from :func:`blk360tool.scanner_calibration.default_calibration`
+        (its ``"mirror_model"``).  None uses one mirror offset, ``beta_c0``,
+        for the whole scan, as the reference exports do.  Rows, columns and
+        intensities do not depend on it.
+    range_shift : sequence of arrays or None
+        Metres to add to the range of each shot, one array per payload, from
+        :func:`blk360tool.range_smoothing.range_shifts`.  Only ``X, Y, Z``
+        change.
 
     Returns
     -------
@@ -654,7 +777,8 @@ def decode_payloads(payloads, encoder, *, validity=True, drop_isolated=False,
         payloads, encoder, chunk_payloads=len(payloads), validity=validity,
         range_a=range_a, range_b=range_b, beta_c0=beta_c0,
         return_model=return_model, progress=progress, workers=workers,
-        invalid_state_sink=sink, r_grid=r_grid, c_grid=c_grid, step=step))
+        invalid_state_sink=sink, r_grid=r_grid, c_grid=c_grid, step=step,
+        mirror_model=mirror_model, range_shift=range_shift))
     if chunks:
         out = {k: np.concatenate([c[k] for c in chunks]).astype(dtypes[k])
                for k in keys}

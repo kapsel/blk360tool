@@ -927,16 +927,43 @@ def synthetic_points(n: int = 10000, seed: int = 42,
 
 
 def decode_from_raw(bin_path: str, *, range_a=None, range_b=None,
-                    beta_c0=None, drop_isolated=False) -> dict:
-    """Decode a raw BLK360 ``dataentry_*.bin`` file with :mod:`blk360tool.raw`."""
+                    beta_c0=None, drop_isolated=False, geometry=None,
+                    range_smoothing=False, signal_ranges=None) -> dict:
+    """Decode a raw BLK360 ``dataentry_*.bin`` file with :mod:`blk360tool.raw`.
+
+    ``range_b`` and ``beta_c0`` default to the scan's own calibration and
+    ``geometry`` to ``"mirror_model"`` (``"single_offset"`` if ``beta_c0`` is
+    given), see :mod:`blk360tool.scanner_calibration`; its warnings are issued
+    with :func:`warnings.warn`.  ``range_smoothing`` and ``signal_ranges`` are
+    those of :func:`blk360tool.pipeline.convert_raw_capture`.
+    """
+    import warnings as _warnings
+    from .scanner_calibration import default_calibration, find_sequence_proto
     from .raw import (type9_payloads, encoder_entries, decode_payloads,
                       scan_grid)
     import os as _os
     pays = type9_payloads(bin_path)
     enc = encoder_entries(bin_path)
     grid = scan_grid(_os.path.splitext(bin_path)[0] + ".proto")
-    pts = decode_payloads(pays, enc, range_a=range_a, range_b=range_b,
-                          beta_c0=beta_c0, drop_isolated=drop_isolated,
+    cal, notes = default_calibration(
+        bin_path, pays, enc, grid,
+        calibration={"range_a": range_a, "range_b": range_b,
+                     "beta_c0": beta_c0}, geometry=geometry,
+        sequence_proto=find_sequence_proto(bin_path))
+    shift = None
+    if range_smoothing or signal_ranges:
+        from .range_smoothing import range_shifts
+        shift, done = range_shifts(pays, enc, cal, signal=signal_ranges,
+                                   smoothing=range_smoothing)
+        notes = notes + done["warnings"]
+    for note in notes:
+        _warnings.warn(f"{_os.path.basename(_os.fspath(bin_path))}: {note}",
+                       stacklevel=2)
+    pts = decode_payloads(pays, enc, range_a=cal["range_a"],
+                          range_b=cal["range_b"], beta_c0=cal["beta_c0"],
+                          mirror_model=cal.get("mirror_model"),
+                          range_shift=shift,
+                          drop_isolated=drop_isolated,
                           r_grid=grid["rows"], c_grid=grid["cols"],
                           step=grid["step"])
     return normalize_points(pts)
