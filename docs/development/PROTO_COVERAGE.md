@@ -71,7 +71,7 @@ leave-one-scan-out error of 0.590 and 0.596 mm against 0.546 mm without them.
 ## Findings about existing parsers
 
 Each names the function.  State on Jan 2: 1 to 6 and 9 are fixed (see
-CHANGELOG, Unreleased); the text below describes the code before the fix.
+CHANGELOG, 0.3.0); the text below describes the code before the fix.
 8 remains, but that model is now only used for captures without the stored
 scanner constants.
 
