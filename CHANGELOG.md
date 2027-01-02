@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `sequence.panorama`: the finished panorama of a sequence in one call, with or
+  without the scan data.  With it, the photos are joined at the distances the
+  scanner measured.
+- `render_panorama` and `render_thermal_panorama` take a `rotation`, and the
+  `panorama` command levels its pictures with the scanner's tilt sensor
+  (`--no-level` keeps the scanner's own frame).
+
+### Changed
+- The photo panorama (`panorama`, `render_panorama`) finishes its colours like
+  point colours: the same automatic white balance, exposure, highlight
+  handling and sRGB output.  It used a grey-world white balance and a fixed
+  linear scale, which came out dark and, in gardens, pink.  White balance and
+  exposure are measured over the full sphere, so size, tiling and cropping do
+  not change the colours.
+- Panoramas no longer match the photos to each other by default, as in
+  `convert_sequence` and `paint_points`; the matching shifted colours without
+  making the seams smaller.  `--solve-gains` (`solve_gains=True`) turns it on.
+- The `panorama` command merges the exposures of a bracketed scan by default
+  (`--no-hdr` uses one exposure).
+
+### Fixed
+- Panoramas, photo and thermal, were mirrored: text in them read backwards.
+  Columns now run clockwise as seen from above.  `equirect_to_cubemap` and
+  `equirect_to_stereographic` expect this direction; their own output is
+  unchanged, but a panorama saved by an earlier version must be flipped first.
+- The depth grid of a panorama was never cached, and every run left an 8 MB
+  file in the cache folder.
+
 ## [0.3.0] - 2027-01-02
 
 ### Fixed

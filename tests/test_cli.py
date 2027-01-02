@@ -152,6 +152,9 @@ def test_cli_sane_defaults():
     assert a.colour is False and a.auto_calibrate is False and a.preset == "none"
     a = p.parse_args(["panorama", "--seq", "24", "--out", "pano.png"])
     assert a.auto_neutral is True and a.no_lens_distortion is False
+    assert a.solve_gains is False and a.hdr is True and a.level is True
+    a = p.parse_args(["panorama", "--seq", "24", "--solve-gains"])
+    assert a.solve_gains is True
     a = p.parse_args(["inspect", "scan.e57"])
     assert a.checksums is True
     a = p.parse_args(["inspect", "scan.e57", "--no-checksums"])

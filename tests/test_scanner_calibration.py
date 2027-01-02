@@ -258,7 +258,7 @@ def test_field_of_view_uses_the_scan_mirror_zero(tmp_path):
                   - np.sort(xyz[1][:, 2])[:m]).max() < 0.02
 
 
-def test_all_entry_points_use_the_scan_calibration(tmp_path):
+def test_all_entry_points_use_the_scan_calibration(tmp_path, monkeypatch):
     path = _capture(tmp_path)
     cal, notes = b.calibrate_scan(path)
     assert notes == []
@@ -275,11 +275,17 @@ def test_all_entry_points_use_the_scan_calibration(tmp_path):
     assert report["calibration_method"] == "stored_constants"
     assert report["calibration"]["beta_c0"] == cal["beta_c0"]
     assert report["calibration"]["geometry"] == "mirror_model"
-    grid_a, _ = b.load_or_build_depth_grid_from_raw(
+    grid_a, cached = b.load_or_build_depth_grid_from_raw(
         str(tmp_path), 3, 7, width=64, cache_dir=str(tmp_path / "cache"))
     xyz = np.stack([want[k] for k in "XYZ"], axis=1).astype(float)
     grid_b = b.build_panorama_depth_grid(xyz, width=64)
     assert np.allclose(grid_a, grid_b)
+    # The grid is stored, with nothing left behind, and read back.
+    assert [p.name for p in (tmp_path / "cache").iterdir()] == [os.path.basename(cached)]
+    monkeypatch.setattr(raw, "decode_payloads", None)
+    grid_c, _ = b.load_or_build_depth_grid_from_raw(
+        str(tmp_path), 3, 7, width=64, cache_dir=str(tmp_path / "cache"))
+    assert np.array_equal(grid_a, grid_c)
 
 
 def test_auto_calibration_without_target(tmp_path, monkeypatch):

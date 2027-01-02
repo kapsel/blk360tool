@@ -206,6 +206,98 @@ def test_tiled_panorama_matches_full_render(monkeypatch):
     assert np.array_equal(auto_f, auto_t)
 
 
+def _flat_panorama(monkeypatch, img, **kw):
+    """Panorama of one photo with the given camera colours (H, W, 3)."""
+    from blk360tool import panorama as pano_mod
+    cams = {1: {"R": np.eye(3), "t": np.zeros(3), "P": np.eye(3),
+                "vignette_grid": None}}
+    monkeypatch.setattr(
+        pano_mod, "_prepare_panorama_photos",
+        lambda *a, **k: ([{"cam_id": 1, "azimuth": 0.0}], [img], cams, None))
+    args = dict(width=128, height=64, Q=np.eye(3), head_sign=1.0, neutral="auto")
+    args.update(kw)
+    return colour.render_panorama({"cameras": cams}, [{}], "unused", **args)
+
+
+def test_panorama_colours_are_finished_like_point_colours(monkeypatch):
+    # A grey scene with a colour cast: dark, mid and bright patches.
+    grey = np.repeat([200.0, 400.0, 400.0, 900.0], 8)[None, :, None]
+    img = (np.ones((16, 1, 1)) * grey * [1.2, 1.0, 0.8]).astype(np.float32)
+    rgb, cov, rep = _flat_panorama(monkeypatch, img)
+    cam = img.reshape(-1, 3)
+    gains = colour.auto_neutral_gains(cam)
+    assert np.allclose(rep["neutral_used"], gains, rtol=0.02)
+    assert rep["neutral_strength"] == 1.0 and rep["neutral_fallback"] == 0.0
+    assert rep["exposure"] == pytest.approx(
+        colour.auto_exposure(cam * gains), rel=0.02)
+    seen = rgb[cov].astype(int)
+    assert np.ptp(seen, axis=1).max() <= 2                 # the cast is gone
+    want = 255 * float(colour.srgb_encode(colour.MID_GREY))
+    assert abs(np.median(seen) - want) <= 2                # mid grey, sRGB
+
+
+def test_panorama_colours_do_not_depend_on_size_or_crop(monkeypatch):
+    ramp = np.linspace(100, 1500, 16)[:, None, None]
+    img = (np.ones((1, 32, 1)) * ramp * [1.1, 1.0, 0.7]).astype(np.float32)
+    _, _, full = _flat_panorama(monkeypatch, img)
+    for kw in ({"width": 64, "height": 32}, {"lat_min": 50.0, "lat_max": 80.0},
+               {"blend_mode": "dominant"}):
+        _, _, rep = _flat_panorama(monkeypatch, img, **kw)
+        assert rep["neutral_used"] == full["neutral_used"]
+        assert rep["exposure"] == full["exposure"]
+
+
+def test_panorama_is_seen_from_the_scanner_and_follows_the_rotation(monkeypatch):
+    # Photo: red left, blue right, green only in the upper half.
+    img = np.full((32, 32, 3), 100.0, dtype=np.float32)
+    img[:, :16, 0] = 900
+    img[:, 16:, 2] = 900
+    img[:16, :, 1] = 900
+    # The camera looks along z with x right and y down; the picture's frame has
+    # x ahead (middle column), y left and z up.
+    ahead = np.array([[0.0, 0, 1], [-1, 0, 0], [0, -1, 0]])
+    rgb, cov, rep = _flat_panorama(monkeypatch, img, rotation=ahead,
+                                   neutral=(1.0, 1.0, 1.0))
+    assert rep["rotated"] is True and cov[32, 64]
+    left, right = rgb[36, 56].astype(int), rgb[36, 72].astype(int)
+    assert left[0] > left[2] + 50 and right[2] > right[0] + 50
+    assert rgb[28, 56, 1] > int(rgb[36, 56, 1]) + 50
+
+
+def test_cube_faces_and_stereographic_view_match_the_panorama_direction():
+    dirs = px._pano_directions(256, 128).reshape(128, 256, 3)
+    picture = np.round((dirs + 1) * 127.5).astype(np.uint8)
+    faces = px.equirect_to_cubemap(picture, face_size=32)
+    ahead = faces["+X"].astype(int)
+    assert abs(ahead[16, 16] - [255, 127, 127]).max() <= 6
+    assert ahead[16, 2, 1] > 200 and ahead[16, 29, 1] < 55       # +Y on the left
+    assert ahead[2, 16, 2] > 200 and ahead[29, 16, 2] < 55       # +Z at the top
+    view, _ = px.equirect_to_stereographic(picture, size=64, fov_deg=120.0)
+    assert view[32, 4, 1] > 200 and view[32, 59, 1] < 55
+
+
+def test_panorama_linear_output_keeps_the_fixed_scale(monkeypatch):
+    monkeypatch.setattr(colour, "OUTPUT", "linear")
+    img = np.full((16, 32, 3), 500.0, dtype=np.float32)
+    rgb, cov, rep = _flat_panorama(monkeypatch, img, neutral=(1.0, 1.0, 1.0),
+                                   scale=0.2)
+    assert rep["exposure"] is None
+    assert np.all(rgb[cov] == 100)
+
+
+@pytest.mark.parametrize("mode", ["reinhard", "filmic"])
+def test_panorama_tone_map_keeps_order_and_range(monkeypatch, mode):
+    ramp = np.linspace(50, 4000, 32)[None, :, None]
+    img = (np.ones((16, 1, 3)) * ramp).astype(np.float32)
+    kw = dict(neutral=(1.0, 1.0, 1.0))
+    plain, cov, _ = _flat_panorama(monkeypatch, img, **kw)
+    mapped, _, _ = _flat_panorama(monkeypatch, img, tone_map=mode, **kw)
+    plain, mapped = plain[cov][:, 1].astype(int), mapped[cov][:, 1].astype(int)
+    means = [mapped[plain == level].mean() for level in np.unique(plain)]
+    assert (np.diff(means) >= 0).all()                     # brighter stays brighter
+    assert np.ptp(mapped) > 100
+
+
 def test_gravity_assisted_registration_and_isolated_report():
     pts = b.synthetic_points(n=500, seed=8, anomalies=False)
     ca, sa = np.cos(0.1), np.sin(0.1)

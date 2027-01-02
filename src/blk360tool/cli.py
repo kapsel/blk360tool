@@ -460,14 +460,21 @@ def build_parser():
     sp.add_argument("--out-dir", default=None)
     sp.add_argument("--width", type=int, default=4096)
     sp.add_argument("--height", type=int, default=2048)
-    sp.add_argument("--hdr", action="store_true")
+    sp.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=True,
+                    help="merge the exposures of a bracketed scan (default: on)")
+    sp.add_argument("--level", action=argparse.BooleanOptionalAction, default=True,
+                    help="level the picture with the scanner's tilt sensor "
+                         "(default: on)")
     sp.add_argument("--no-mirror", action="store_true")
     sp.add_argument("--mirror-u", action="store_true",
                     help="mirror thermal/panorama U axis")
     sp.add_argument("--thermal", action="store_true")
     sp.add_argument("--feather", type=float, default=0.15)
     sp.add_argument("--angle-power", type=float, default=1.0)
-    sp.add_argument("--no-solve-gains", action="store_true")
+    sp.add_argument("--solve-gains", action=argparse.BooleanOptionalAction,
+                    default=False,
+                    help="match the photos to each other by gains solved from "
+                         "their overlaps; can shift colours (default: off)")
     sp.add_argument("--auto-neutral", action=argparse.BooleanOptionalAction,
                     default=True,
                     help="estimate scene neutral gains automatically (default: on)")
@@ -481,7 +488,9 @@ def build_parser():
     sp.add_argument("--denoise-passes", type=int, default=1)
     sp.add_argument("--tile-rows", type=int, default=None,
                     help="render in horizontal bands of this height")
-    sp.add_argument("--scale", type=float, default=0.16)
+    sp.add_argument("--scale", type=float, default=0.16,
+                    help="fixed scale of linear output; not used with the "
+                         "default sRGB output")
     sp.add_argument("--max-photos", type=int, default=None)
     sp.add_argument("--depth-width", type=int, default=2048)
     sp.add_argument("--depth-cache-dir", default=cache_default,

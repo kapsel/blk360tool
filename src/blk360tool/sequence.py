@@ -9,8 +9,9 @@ preview and export whole sequences:
 - :func:`convert_sequence` decodes and filters the scan once and colours it
   from the photos and/or the thermal frames.
 - :func:`write_e57` writes a :class:`Capture` with full metadata.
-- :func:`paint_points` colours arbitrary scanner-frame points from the photos
-  (e.g. a sphere, for a panorama preview without the scan data).
+- :func:`panorama` joins the photos into one picture, with or without the scan
+  data.
+- :func:`paint_points` colours arbitrary scanner-frame points from the photos.
 - :func:`level_rotation` is the rotation that levels the scanner frame using
   the IMU tilt.
 
@@ -20,6 +21,7 @@ Data problems (missing scan entry, no photos, ...) raise
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -200,6 +202,18 @@ def write_e57(capture, out_path, *, thermal=False, name=None, metadata=True):
                                  scan_name=name)
 
 
+def _available_photos(raw_dir, seq):
+    """``(all items, the sequence's photos whose data is there)``."""
+    items = acl.inventory_raw(raw_dir) if os.path.isdir(raw_dir) else []
+    photos = [d for d in photo_entries(raw_dir, seq, items=items)
+              if os.path.exists(os.path.join(raw_dir, f"dataentry_{d['entry_id']}.bin"))]
+    if not photos:
+        raise SequenceError(f"sequence {seq}: no photos available")
+    if not os.path.exists(os.path.join(raw_dir, f"datasequence_{int(seq)}.proto")):
+        raise SequenceError(f"sequence {seq}: no camera calibration")
+    return items, photos
+
+
 def paint_points(raw_dir, seq, xyz, *, blend=True, auto_neutral=False,
                  hdr=False, apply_distortion=True):
     """Colour arbitrary (N,3) scanner-frame points from the sequence's photos.
@@ -209,19 +223,63 @@ def paint_points(raw_dir, seq, xyz, *, blend=True, auto_neutral=False,
     bool (N,))``.
     """
     raw_dir = os.fspath(raw_dir)
-    items = acl.inventory_raw(raw_dir) if os.path.isdir(raw_dir) else []
-    photos = [d for d in photo_entries(raw_dir, seq, items=items)
-              if os.path.exists(os.path.join(raw_dir, f"dataentry_{d['entry_id']}.bin"))]
-    if not photos:
-        raise SequenceError(f"sequence {seq}: no photos available")
-    if not os.path.exists(os.path.join(raw_dir, f"datasequence_{int(seq)}.proto")):
-        raise SequenceError(f"sequence {seq}: no camera calibration")
+    _all, photos = _available_photos(raw_dir, seq)
     coverage = []
     rgb, _info = PL.photo_point_colours(
         np.asarray(xyz, dtype=np.float64), seq, raw_dir, items=photos, hdr=hdr,
         auto_neutral=auto_neutral, apply_distortion=apply_distortion,
         blend=blend, coverage=coverage)
     return rgb, coverage[0]
+
+
+# Distance (m) at which the photos are joined when the scan is not there.
+PANORAMA_DISTANCE = 10.0
+
+
+def panorama(raw_dir, seq, *, width=4096, level=True, hdr=True,
+             auto_neutral=True, use_scan=True, cache_dir=None, info=None):
+    """Panorama of the sequence's photos, as seen from the scanner.
+
+    Returns ``(rgb uint8 (width/2, width, 3), covered bool (width/2, width))``;
+    the picture is not mirrored and, with ``level`` and an IMU entry, level.
+    Colours are finished like those of :func:`convert_sequence`.
+
+    With ``use_scan`` and the scan's data file the photos are joined at the
+    distances the scanner measured, so near objects are not doubled; the
+    distances are cached in ``cache_dir``.  Otherwise, as in a preview before
+    the scan is downloaded, or when the scan cannot be read (with a warning),
+    everything counts as ``PANORAMA_DISTANCE`` away.
+    ``info`` (a dict) receives the report of ``render_panorama`` and
+    ``scan_distances``, whether the scan was used.
+    """
+    from .panorama import load_or_build_depth_grid_from_raw, render_panorama
+    raw_dir = os.fspath(raw_dir)
+    items, photos = _available_photos(raw_dir, seq)
+    grid = None
+    if use_scan:
+        try:
+            entry, bin_path = scan_entry(raw_dir, seq, items=items)
+        except SequenceError:
+            bin_path = None
+        if bin_path is not None and os.path.exists(bin_path):
+            try:
+                grid, _path = load_or_build_depth_grid_from_raw(
+                    raw_dir, seq, entry, cache_dir=cache_dir)
+            except Exception as exc:        # an aborted or damaged scan
+                warnings.warn(f"{os.path.basename(bin_path)}: no distances for "
+                              f"the panorama ({exc})", stacklevel=2)
+    measured = grid is not None
+    if not measured:
+        grid = np.full((2, 4), PANORAMA_DISTANCE, dtype=np.float32)
+    rgb, covered, report = render_panorama(
+        acl.parse_datasequence_proto(
+            os.path.join(raw_dir, f"datasequence_{int(seq)}.proto")),
+        photos, raw_dir, width=int(width), height=int(width) // 2, hdr=hdr,
+        neutral="auto" if auto_neutral else None, depth_grid=grid,
+        rotation=level_rotation(raw_dir, seq) if level else None)
+    if info is not None:
+        info.update(report, scan_distances=measured)
+    return rgb, covered
 
 
 def tilt(raw_dir, seq):
@@ -260,6 +318,7 @@ def level_rotation(raw_dir, seq):
 
 __all__ = [
     "Capture", "SequenceError", "DEFAULT_PRESET", "scan_entry", "photo_entries",
-    "thermal_entries", "convert_sequence", "write_e57", "paint_points", "tilt",
+    "thermal_entries", "convert_sequence", "write_e57", "paint_points", "panorama",
+    "PANORAMA_DISTANCE", "tilt",
     "quaternion_matrix", "level_rotation",
 ]

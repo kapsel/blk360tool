@@ -144,7 +144,7 @@ scan (`blk360_seqNNN_scanMMMM.e57`, `_coloured.e57`, `.ply`, etc.).
 - `filter` / `convert`: preset **clean** (duplicates/intensity/far-cluster cleanup); use `--preset none` to skip.
 - `convert`: auto-calibration on (matching target fit if present, else the scan's own stored calibration), auto-colour on when ffmpeg and RGB photos exist, auto-neutral on, overlap gain solving on, metadata on, lens distortion on. Use `--no-colour`, `--no-auto-calibrate`, `--no-auto-neutral`, `--no-solve-gains`, `--no-metadata`, `--no-lens-distortion` to opt out.
 - `colour`: overlap gain solving, auto-neutral and lens distortion on by default.
-- `panorama`: 4096×2048, feather blending, overlap gains, auto-neutral, scan-depth parallax, lens distortion, thermal radiometric matching and tiled rendering (auto for large images) on by default.
+- `panorama`: 4096×2048, feather blending, auto-neutral, automatic exposure with sRGB output as for point colours, scan-depth parallax, lens distortion, thermal radiometric matching and tiled rendering (auto for large images) on by default. HDR merging of bracketed scans and levelling with the tilt sensor are on too; `--no-hdr`, `--no-level` to opt out. `--solve-gains` also matches the photos to each other.
 - `inspect`: page CRC-32C checksum verification on by default (`--no-checksums` to skip).
 - `undistort`: JPG output and full-FOV auto-scale on by default; `--format png` or `--no-auto-scale` for alternatives.
 - `ply`: binary little-endian PLY by default; `--ascii` for text.
@@ -240,6 +240,8 @@ sq.write_e57(cap, "out/seq14_thermal.e57", thermal=True)
 # e.g. a sphere for an equirectangular preview, levelled with the IMU tilt.
 R = sq.level_rotation("raw", 14)           # scanner -> level frame, or None
 rgb, covered = sq.paint_points("raw", 14, sphere_xyz @ R)
+# the finished panorama; also works before the scan itself is downloaded
+picture, covered = sq.panorama("raw", 14, width=4096)
 ```
 
 The scan is decoded once for both colourings.  `blend=False` takes each

@@ -176,8 +176,9 @@ def load_or_build_depth_grid_from_raw(raw_dir, seq, scan, width=2048,
     if grid is not None:
         try:
             from .tools import atomic_output
-            with atomic_output(cache_path) as tmp:
-                np.savez(tmp, grid=grid.astype(np.float32), tag=tag)
+            # an open file: given a name, numpy would add ".npz" to it
+            with atomic_output(cache_path) as tmp, open(tmp, "wb") as f:
+                np.savez(f, grid=grid.astype(np.float32), tag=tag)
         except Exception:
             cache_path = None
     return grid, cache_path
@@ -412,23 +413,40 @@ def _pano_seam_metric(rgb, dom):
     }
 
 
+# Grid (columns, rows) over the full sphere on which the white balance and the
+# output exposure of a panorama are measured.
+_TONE_GRID = (720, 360)
+
+
 def render_panorama(seq, photo_entries, raw_dir, *, width=4096, height=2048,
                     Q=None, hdr=False, mirror_u=True, feather=0.15,
-                    angle_power=1.0, solve_gains=True, scale=0.16,
+                    angle_power=1.0, solve_gains=False, scale=0.16,
                     max_photos=None, neutral=None, gain_rays=30000,
                     head_sign=-1.0, background=(0, 0, 0), depth_grid=None,
                     sharpen=0.0, blend_mode="feather", gamma=1.0,
                     contrast=1.0, saturation=1.0, brightness=0.0,
                     lat_min=-90.0, lat_max=90.0, tone_map="none",
                     tone_exposure=1.0, denoise=0.0, denoise_passes=1,
-                    tile_rows=None, apply_distortion=True):
+                    tile_rows=None, apply_distortion=True, rotation=None):
     """Stitch all sequence photos into an equirectangular RGB panorama.
 
-    The panorama uses scanner-frame directions: +Z is up, longitude
-    ``atan2(Y, X)`` spans -pi..pi left-to-right, latitude spans +pi/2..-pi/2
-    top-to-bottom.  Photos are HDR-merged (if ``hdr=True``), vignette and
+    The picture shows the scene as seen from the scanner (not mirrored): +Z is
+    up, longitude ``atan2(Y, X)`` runs pi..-pi left-to-right (clockwise seen
+    from above), latitude +pi/2..-pi/2 top-to-bottom.  The directions are
+    scanner-frame directions, or those of the frame that ``rotation`` (3x3,
+    scanner frame to picture frame, e.g. ``sequence.level_rotation``) gives.
+    Photos are HDR-merged (if ``hdr=True``), vignette and
     white-balance corrected, optionally gain-matched over their overlaps and
     blended with angular/edge feathering for seamless transitions.
+
+    Colours are finished as for points (``colour.blend_point_colours``):
+    white balance (``neutral="auto"`` estimates it with
+    ``colour.auto_neutral_gains``), colour matrix, exposure from the scene's
+    median luminance, highlight handling and the sRGB curve.  White balance
+    and exposure are measured on a fixed grid over the full sphere, so they do
+    not depend on the output size, the tiling or the latitude range.
+    ``tone_map`` replaces the highlight handling.  ``scale`` is used only with
+    ``colour.OUTPUT = "linear"``.
 
     Returns (rgb_uint8 (H,W,3), coverage_bool (H,W), report_dict).
     """
@@ -436,6 +454,8 @@ def render_panorama(seq, photo_entries, raw_dir, *, width=4096, height=2048,
         Q = _col.Q_EXACT
     if neutral is None:
         neutral = (0.8601, 1.0, 1.0242)
+    if isinstance(neutral, str) and neutral != "auto":
+        raise ValueError("neutral must be None, 'auto', or an RGB triple")
     if blend_mode not in ("feather", "top2", "dominant", "multiband"):
         raise ValueError("blend_mode must be feather, top2, dominant or multiband")
     metas, rgbs, cams, cm = _prepare_panorama_photos(
@@ -460,28 +480,30 @@ def render_panorama(seq, photo_entries, raw_dir, *, width=4096, height=2048,
         raise ValueError("require -90 <= lat_min < lat_max <= 90")
     if tile_rows is not None and blend_mode == "multiband":
         raise ValueError("tile_rows is not supported for multiband blending")
-    lon = ((np.arange(W, dtype=np.float32) + 0.5) / W * (2.0 * math.pi)
-           - math.pi)
     lat_top = math.radians(float(lat_max))
     lat_bot = math.radians(float(lat_min))
     Npix = H * W
 
-    def _band_dirs(y0, y1):
-        lat = (lat_top
-               - (np.arange(y0, y1, dtype=np.float32) + 0.5) / H
-               * (lat_top - lat_bot))
+    def _grid_dirs(y0, y1, cols, rows, top, bottom):
+        """Directions of rows y0..y1 of a cols x rows longitude/latitude grid."""
+        lon = (math.pi
+               - (np.arange(cols, dtype=np.float32) + 0.5) / cols * (2.0 * math.pi))
+        lat = (top
+               - (np.arange(y0, y1, dtype=np.float32) + 0.5) / rows
+               * (top - bottom))
         cl = np.cos(lat)[:, None]
         sl = np.sin(lat)[:, None]
-        d = np.empty(((y1 - y0) * W, 3), dtype=np.float32)
+        d = np.empty(((y1 - y0) * cols, 3), dtype=np.float32)
         d[:, 0] = (cl * np.cos(lon)[None, :]).ravel()
         d[:, 1] = (cl * np.sin(lon)[None, :]).ravel()
-        d[:, 2] = np.broadcast_to(sl, (y1 - y0, W)).ravel()
-        return d
+        d[:, 2] = np.broadcast_to(sl, (y1 - y0, cols)).ravel()
+        return d if rotation is None else d @ np.asarray(rotation, dtype=np.float32)
 
-    def _process_band(y0, y1):
-        """Accumulate one horizontal band -> (cam [(rows*W),3], mask, dom)."""
-        dirs = _band_dirs(y0, y1)
-        nb = (y1 - y0) * W
+    def _blend_photos(dirs, rows, cols, blend_mode):
+        """Blend all photos over a rows x cols block of directions.
+
+        Returns (camera RGB (N,3), coverage mask, dominant photo index)."""
+        nb = len(dirs)
         depths = _sample_depth_dirs(depth_grid, dirs) if depth_grid is not None else None
         accum = np.zeros((nb, 3), dtype=np.float32)
         wsum = np.zeros(nb, dtype=np.float32)
@@ -545,12 +567,12 @@ def render_panorama(seq, photo_entries, raw_dir, *, width=4096, height=2048,
         if blend_mode == "multiband" and bmask.any():
             cam_wide_f = np.zeros((nb, 3), dtype=np.float32)
             cam_wide_f[bmask] = accum[bmask] / wsum[bmask][:, None]
-            mask2 = bmask.reshape(y1 - y0, W)
+            mask2 = bmask.reshape(rows, cols)
             wide_low = _box_blur_rgb(
-                cam_wide_f.reshape(y1 - y0, W, 3), mask2, passes=2)
+                cam_wide_f.reshape(rows, cols, 3), mask2, passes=2)
             narrow_low = _box_blur_rgb(
-                cam.reshape(y1 - y0, W, 3), mask2, passes=2)
-            mb = wide_low + (cam.reshape(y1 - y0, W, 3) - narrow_low)
+                cam.reshape(rows, cols, 3), mask2, passes=2)
+            mb = wide_low + (cam.reshape(rows, cols, 3) - narrow_low)
             cam = mb.reshape(nb, 3)
         return cam, bmask, dom
 
@@ -567,54 +589,46 @@ def render_panorama(seq, photo_entries, raw_dir, *, width=4096, height=2048,
     rgb = np.zeros((Npix, 3), dtype=np.uint8)
     coverage = np.zeros((H, W), dtype=bool)
     domg = np.full((H, W), -1, dtype=np.int16)
-    neutral_used = None
-    neutral_arr = None
-    cached_bands = None
-    if isinstance(neutral, str):
-        if neutral != "auto":
-            raise ValueError("neutral must be None, 'auto', or an RGB triple")
-        # Compute global mean over all bands once, keeping band results so
-        # the tiled path does not project every ray twice.
-        cached_bands = []
-        sum_cam = np.zeros(3, dtype=np.float64)
-        count_cam = 0
-        for y0, y1 in bands:
-            cam_b, mask_b, dom_b = _process_band(y0, y1)
-            cached_bands.append((y0, y1, cam_b, mask_b, dom_b))
-            if mask_b.any():
-                sum_cam += cam_b[mask_b].astype(np.float64).sum(axis=0)
-                count_cam += int(mask_b.sum())
-        if count_cam > 0:
-            mu = sum_cam / count_cam
-            g = float(mu[1]) if mu[1] > 1e-6 else float(mu.mean())
-            neutral_used = [
-                float(np.clip(g / max(float(mu[0]), 1e-6), 0.35, 2.8)),
-                1.0,
-                float(np.clip(g / max(float(mu[2]), 1e-6), 0.35, 2.8)),
-            ]
-        else:
-            neutral_used = [1.0, 1.0, 1.0]
-    elif neutral is not None:
-        neutral_used = [float(x) for x in neutral]
-    else:
-        neutral_used = [1.0, 1.0, 1.0]
-    neutral_arr = np.asarray(neutral_used, dtype=np.float32)
     if cm is None:
         cm = np.eye(3)
     cm32 = np.asarray(cm, dtype=np.float32)
 
-    for bi, (y0, y1) in enumerate(bands):
-        if cached_bands is not None:
-            _y0, _y1, cam_b, mask_b, dom_b = cached_bands[bi]
-        else:
-            cam_b, mask_b, dom_b = _process_band(y0, y1)
+    # White balance and exposure, once for the whole panorama.
+    srgb = _col.OUTPUT == "srgb"
+    tone_info = {}
+    exposure = None
+    if srgb or isinstance(neutral, str):
+        gw, gh = _TONE_GRID
+        cam_s, mask_s, _dom = _blend_photos(
+            _grid_dirs(0, gh, gw, gh, math.pi / 2.0, -math.pi / 2.0),
+            gh, gw, "feather")
+        cam_s = cam_s[mask_s]
+    if isinstance(neutral, str):
+        neutral_used = _col.auto_neutral_gains(cam_s, cm, info=tone_info)
+    else:
+        neutral_used = [float(x) for x in neutral]
+    neutral_arr = np.asarray(neutral_used, dtype=np.float32)
+    if srgb:
+        exposure = _col.auto_exposure((cam_s * neutral_arr[None, :]) @ cm32)
+
+    for y0, y1 in bands:
+        cam_b, mask_b, dom_b = _blend_photos(
+            _grid_dirs(y0, y1, W, H, lat_top, lat_bot), y1 - y0, W, blend_mode)
         nb = (y1 - y0) * W
         if mask_b.any():
             cam_sel = (cam_b[mask_b] * neutral_arr[None, :])
-            lin = (cam_sel @ cm32) * float(scale) / 255.0
-            lin = tone_map_rgb(lin, mode=tone_map, exposure=tone_exposure)
+            lin = cam_sel @ cm32
             out = np.zeros((nb, 3), dtype=np.uint8)
-            out[mask_b] = np.clip(np.round(lin * 255.0), 0, 255).astype(np.uint8)
+            if srgb and tone_map in (None, "none"):
+                out[mask_b] = _col.encode_output(lin, exposure)
+            elif srgb:
+                lin = tone_map_rgb(lin * exposure, mode=tone_map,
+                                   exposure=tone_exposure)
+                out[mask_b] = _col.encode_output(lin, 1.0, highlights=False)
+            else:
+                lin = tone_map_rgb(lin * float(scale) / 255.0, mode=tone_map,
+                                   exposure=tone_exposure)
+                out[mask_b] = np.clip(np.round(lin * 255.0), 0, 255).astype(np.uint8)
             if background is not None and (~mask_b).any():
                 out[~mask_b] = np.asarray(background, dtype=np.uint8)
             rgb[y0 * W:y1 * W] = out
@@ -651,9 +665,13 @@ def render_panorama(seq, photo_entries, raw_dir, *, width=4096, height=2048,
         "gain_overlap_observations": int(n_obs),
         "hdr": bool(hdr),
         "mirror_u": bool(mirror_u),
+        "rotated": rotation is not None,
         "feather": float(feather),
         "blend_mode": blend_mode,
         "neutral_used": neutral_used,
+        **tone_info,
+        "output_encoding": _col.OUTPUT,
+        "exposure": exposure,
         "scale": float(scale),
         "sharpen": float(sharpen),
         "denoise": float(denoise),

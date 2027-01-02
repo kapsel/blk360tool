@@ -1420,6 +1420,8 @@ def _panorama_one(seq, scan, out, args, raw_dir, seq_proto=None, items=None):
                         calibration=pano_cal)
                 except Exception as exc:
                     depth_error = f"{type(exc).__name__}: {exc}"
+    from .sequence import level_rotation
+    rotation = level_rotation(raw_dir, seq) if args.level else None
     if args.thermal:
         thermal = [d for d in items if d.get("kind") == "thermal"
                    and d.get("photo")]
@@ -1429,7 +1431,8 @@ def _panorama_one(seq, scan, out, args, raw_dir, seq_proto=None, items=None):
         rgb, coverage, rep = px.render_thermal_panorama(
             seq_proto, thermal, raw_dir, width=args.width, height=args.height,
             mirror_u=args.mirror_u, depth_grid=depth_grid,
-            radiometric=not getattr(args, "no_thermal_radiometric", False))
+            radiometric=not getattr(args, "no_thermal_radiometric", False),
+            rotation=rotation)
     else:
         photos = [d for d in items if d["kind"] == "photo" and d.get("photo")
                   and d["photo"].get("cam_id") in (1, 2, 3)]
@@ -1441,7 +1444,7 @@ def _panorama_one(seq, scan, out, args, raw_dir, seq_proto=None, items=None):
             width=args.width, height=args.height,
             hdr=args.hdr, mirror_u=not args.no_mirror,
             feather=args.feather, angle_power=args.angle_power,
-            solve_gains=not args.no_solve_gains, scale=args.scale,
+            solve_gains=args.solve_gains, scale=args.scale,
             max_photos=args.max_photos, depth_grid=depth_grid,
             sharpen=args.sharpen, blend_mode=args.blend_mode,
             neutral=neutral, gamma=args.gamma, contrast=args.contrast,
@@ -1451,6 +1454,7 @@ def _panorama_one(seq, scan, out, args, raw_dir, seq_proto=None, items=None):
             denoise=args.denoise, denoise_passes=args.denoise_passes,
             tile_rows=getattr(args, "tile_rows", None),
             apply_distortion=not getattr(args, "no_lens_distortion", False),
+            rotation=rotation,
         )
     _write_panorama_file(out, rgb, args.width, args.height,
                          bit_depth=args.bit_depth)
@@ -1461,6 +1465,7 @@ def _panorama_one(seq, scan, out, args, raw_dir, seq_proto=None, items=None):
         "depth_scan": depth_scan,
         "depth_grid_used": bool(depth_grid is not None),
         "depth_error": depth_error,
+        "levelled": rotation is not None,
         "output": out,
         "output_bytes": int(os.path.getsize(out)) if os.path.exists(out) else 0,
         "elapsed_s": round(time.time() - t0, 2),

@@ -164,7 +164,7 @@ def equirect_to_cubemap(rgb, coverage=None, face_size=1024):
         x, y, z = vec[:, 0], vec[:, 1], vec[:, 2]
         lon = np.arctan2(y, x)
         lat = np.arcsin(np.clip(z, -1.0, 1.0))
-        ex = (lon + math.pi) / (2.0 * math.pi) * w - 0.5
+        ex = (math.pi - lon) / (2.0 * math.pi) * w - 0.5
         ey = (math.pi / 2.0 - lat) / math.pi * h - 0.5
         sampled = _sample_equirect_bilinear(arr, ex, ey).reshape(size, size, 3)
         if cov is not None:
@@ -288,7 +288,7 @@ def equirect_to_stereographic(rgb, coverage=None, size=1024, fov_deg=180.0,
     dirz = xc * rvec[2] + yc * dvec[2] + zc * nvec[2]
     lon = np.arctan2(diry, dirx)
     lat = np.arcsin(np.clip(dirz, -1.0, 1.0))
-    ex = (lon + math.pi) / (2.0 * math.pi) * w - 0.5
+    ex = (math.pi - lon) / (2.0 * math.pi) * w - 0.5
     ey = (math.pi / 2.0 - lat) / math.pi * h - 0.5
 
     sampled = _sample_equirect_bilinear(
@@ -676,13 +676,13 @@ addEventListener('resize',fit); fit();
 # ---------------------------------------------------------------------------
 
 
-def _pano_directions(width, height):
-    """Unit ray directions in render_panorama's equirectangular world frame."""
+def _pano_directions(width, height, rotation=None):
+    """Scanner-frame unit ray directions of ``render_panorama``'s pixels."""
     w, h = int(width), int(height)
     if w < 2 or h < 2:
         raise ValueError("panorama dimensions too small")
-    lon = ((np.arange(w, dtype=np.float32) + 0.5) / w * (2.0 * math.pi)
-           - math.pi)
+    lon = (math.pi
+           - (np.arange(w, dtype=np.float32) + 0.5) / w * (2.0 * math.pi))
     lat = (math.pi / 2.0
            - (np.arange(h, dtype=np.float32) + 0.5) / h * math.pi)
     cl = np.cos(lat)[:, None]
@@ -691,7 +691,7 @@ def _pano_directions(width, height):
     dirs[:, 0] = (cl * np.cos(lon)[None, :]).ravel()
     dirs[:, 1] = (cl * np.sin(lon)[None, :]).ravel()
     dirs[:, 2] = np.broadcast_to(sl, (h, w)).ravel()
-    return dirs
+    return dirs if rotation is None else dirs @ np.asarray(rotation, dtype=np.float32)
 
 
 def _estimate_thermal_radiometric(raw_values, ref_values, *,
@@ -737,7 +737,7 @@ def _estimate_thermal_radiometric(raw_values, ref_values, *,
 def render_thermal_panorama(seq, thermal_entries, raw_dir, *, width=1024,
                             height=512, Q=None, mirror_u=False, rule="feather",
                             raw_low=None, raw_high=None, background=(0, 0, 0),
-                            depth_grid=None, radiometric=True):
+                            depth_grid=None, radiometric=True, rotation=None):
     """Stitch Lepton thermal frames into an equirectangular palette panorama.
 
     Each panorama ray is projected into the thermal camera 4 frames using the
@@ -779,6 +779,9 @@ def render_thermal_panorama(seq, thermal_entries, raw_dir, *, width=1024,
         percentile), consistent with ``colour.thermal_colours``.
     background : tuple of 3 ints or None
         RGB fill for uncovered pixels (``None`` leaves zeros).
+    rotation : ndarray, optional
+        3x3 rotation, scanner frame to picture frame, as in
+        ``render_panorama``.
 
     Returns
     -------
@@ -823,7 +826,7 @@ def render_thermal_panorama(seq, thermal_entries, raw_dir, *, width=1024,
         )
 
     w, h = int(width), int(height)
-    dirs = _pano_directions(w, h)
+    dirs = _pano_directions(w, h, rotation)
     depths = (_sample_depth_dirs(depth_grid, dirs)
               if depth_grid is not None else None)
     npix = w * h

@@ -86,6 +86,49 @@ def test_missing_scan_is_a_sequence_error(tmp_path):
 
 
 # --------------------------------------------------------------------------- local data
+def test_panorama_uses_the_scan_when_it_is_there(tmp_path, monkeypatch):
+    from blk360tool import panorama as pano
+    items = [{"sequence": 5, "kind": "scan", "entry_id": 7, "timestamp": 1},
+             {"sequence": 5, "kind": "photo", "entry_id": 8, "photo": {"cam_id": 1}},
+             {"sequence": 5, "kind": "photo", "entry_id": 9, "photo": {"cam_id": 1}}]
+    monkeypatch.setattr(acl, "inventory_raw", lambda folder: items)
+    monkeypatch.setattr(acl, "parse_datasequence_proto", lambda path: {})
+    monkeypatch.setattr(pano, "load_or_build_depth_grid_from_raw",
+                        lambda *a, **k: (np.full((4, 8), 3.0), None))
+    calls = []
+    monkeypatch.setattr(pano, "render_panorama", lambda seq, photos, raw, **kw: (
+        calls.append((photos, kw)) or ("rgb", "covered", {"hdr": kw["hdr"]})))
+    monkeypatch.setattr(sq, "level_rotation", lambda raw, seq: "tilt")
+    with pytest.raises(sq.SequenceError, match="no photos"):
+        sq.panorama(tmp_path, 5)
+    (tmp_path / "dataentry_8.bin").write_bytes(b"")
+    with pytest.raises(sq.SequenceError, match="no camera calibration"):
+        sq.panorama(tmp_path, 5)
+    (tmp_path / "datasequence_5.proto").write_bytes(b"")
+    info = {}
+    assert sq.panorama(tmp_path, 5, width=512, info=info) == ("rgb", "covered")
+    photos, kw = calls[-1]
+    assert [p["entry_id"] for p in photos] == [8]           # 9 is not there
+    assert (kw["width"], kw["height"], kw["rotation"]) == (512, 256, "tilt")
+    assert kw["neutral"] == "auto" and kw["hdr"] is True
+    assert np.all(kw["depth_grid"] == sq.PANORAMA_DISTANCE)
+    assert info == {"hdr": True, "scan_distances": False}
+    (tmp_path / "dataentry_7.bin").write_bytes(b"")
+    sq.panorama(tmp_path, 5, level=False, info=info)
+    assert np.all(calls[-1][1]["depth_grid"] == 3.0) and info["scan_distances"]
+    assert calls[-1][1]["rotation"] is None
+    sq.panorama(tmp_path, 5, use_scan=False, info=info)
+    assert not info["scan_distances"]
+
+    def damaged(*args, **kwargs):
+        raise ValueError("no scanlines")
+    monkeypatch.setattr(pano, "load_or_build_depth_grid_from_raw", damaged)
+    with pytest.warns(UserWarning, match="dataentry_7.bin.*no scanlines"):
+        sq.panorama(tmp_path, 5, info=info)
+    assert not info["scan_distances"]
+    assert np.all(calls[-1][1]["depth_grid"] == sq.PANORAMA_DISTANCE)
+
+
 @local
 def test_convert_sequence_writes_colour_and_thermal(tmp_path):
     cap = sq.convert_sequence(RAW, 14, colour=True, thermal=True, auto_neutral=True)
@@ -150,3 +193,23 @@ def test_jpeg_backends_agree(monkeypatch):
     f = acl.decode_jpeg12(path, use_cache=False)
     assert a.shape == f.shape and a.dtype == f.dtype
     assert np.abs(a.astype(int) - f.astype(int)).max() <= 1
+
+
+@local
+def test_local_panorama_has_the_colours_of_painted_points(tmp_path):
+    info = {}
+    rgb, covered = sq.panorama(RAW, 24, width=512, use_scan=False, info=info)
+    assert rgb.shape == (256, 512, 3) and covered.mean() > 0.75
+    lon = np.pi - (np.arange(512) + 0.5) / 512 * 2 * np.pi
+    lat = np.pi / 2 - (np.arange(256) + 0.5) / 256 * np.pi
+    level = np.stack([np.cos(lat)[:, None] * np.cos(lon),
+                      np.cos(lat)[:, None] * np.sin(lon),
+                      np.repeat(np.sin(lat)[:, None], 512, 1)], -1).reshape(-1, 3)
+    points = level @ sq.level_rotation(RAW, 24) * sq.PANORAMA_DISTANCE
+    painted, seen = sq.paint_points(RAW, 24, points, auto_neutral=True, hdr=True)
+    both = covered & seen.reshape(256, 512)
+    assert both.sum() > 0.98 * covered.sum()
+    off = np.abs(rgb[both].astype(int) - painted.reshape(256, 512, 3)[both])
+    assert np.median(off) <= 2 and off.mean() < 4
+    near, _ = sq.panorama(RAW, 24, width=512, cache_dir=str(tmp_path), info=info)
+    assert info["scan_distances"] and near.shape == rgb.shape
